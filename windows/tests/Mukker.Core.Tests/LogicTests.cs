@@ -121,6 +121,30 @@ public class SnippetJsonTests
 
 public class TranslationTests
 {
+    [Theory]
+    [InlineData("The meeting has been moved to Thursday afternoon, please let everyone know.", TranslationSourceLanguage.English)]
+    [InlineData("Das Treffen wurde auf Donnerstagnachmittag verschoben, bitte gib allen Bescheid.", TranslationSourceLanguage.German)]
+    [InlineData("A megbeszélést csütörtök délutánra tettük át, kérlek, szólj mindenkinek.", TranslationSourceLanguage.Hungarian)]
+    [InlineData("Köszönöm szépen, ez nagyon jó lesz.", TranslationSourceLanguage.Hungarian)]
+    [InlineData("Ich weiß nicht, ob das heute noch klappt.", TranslationSourceLanguage.German)]
+    [InlineData("La réunion a été déplacée à jeudi après-midi, merci de prévenir tout le monde.", TranslationSourceLanguage.Other)]
+    [InlineData("", TranslationSourceLanguage.Other)]
+    [InlineData("12345", TranslationSourceLanguage.Other)]
+    public void DetectsSourceLanguage(string text, TranslationSourceLanguage expected) =>
+        Assert.Equal(expected, LanguageDetector.Detect(text));
+
+    [Fact]
+    public void DefaultTargetsMatchTheMac()
+    {
+        var t = new TranslationSettings();
+        Assert.Equal(TranslationLanguage.Hungarian, t.TargetFor(TranslationSourceLanguage.English));
+        Assert.Equal(TranslationLanguage.Hungarian, t.TargetFor(TranslationSourceLanguage.German));
+        Assert.Equal(TranslationLanguage.German, t.TargetFor(TranslationSourceLanguage.Hungarian));
+        Assert.Equal(TranslationLanguage.Hungarian, t.TargetFor(TranslationSourceLanguage.Other));
+        Assert.True(t.CopiesSelection);
+        Assert.Equal(TranslationLanguage.German, t.TargetForText("Szia, hogy vagy? Minden rendben van?"));
+    }
+
     [Fact]
     public void PromptFencesTheText()
     {

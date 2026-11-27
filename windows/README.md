@@ -78,8 +78,12 @@ Builds for Windows on ARM (arm64) and x64.
 ### Translate
 
 - **Ctrl+Shift+E** → English, **Ctrl+Shift+H** → Hungarian, **Ctrl+Shift+G** → German.
-- **The source:** the text selected in the focused app, read through UI Automation and never
-  copied. With nothing selected (or in an app that doesn't expose its selection), it uses the
+- **Ctrl+Shift+T** → the *default target* for the text's own language, detected on the PC:
+  Hungarian from English and German, German from Hungarian. Change each pairing in
+  **Settings → Translate → Default target**.
+- **The source:** the text selected in the focused app, read through UI Automation (never a
+  simulated Ctrl+C) and then copied, so it lands in the clipboard history beside its translation
+  (switch that off in **Settings → Translate**). With nothing selected (or in an app that doesn't expose its selection), it uses the
   newest clipboard history item. Chromium-based browsers (Chrome, Edge, Brave…) and Electron apps
   (VS Code, Slack…) build their accessibility data only when asked, so the first press in such an
   app shows "Reading the selection…" for a second or two.

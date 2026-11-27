@@ -372,9 +372,19 @@ internal sealed partial class SettingsWindow : Window
         ShortcutRow(g, "Translate to English", s => s.TranslateEnglish, (s, v) => s.TranslateEnglish = v);
         ShortcutRow(g, "Translate to Hungarian", s => s.TranslateHungarian, (s, v) => s.TranslateHungarian = v);
         ShortcutRow(g, "Translate to German", s => s.TranslateGerman, (s, v) => s.TranslateGerman = v);
+        ShortcutRow(g, "Translate to default language", s => s.TranslateAuto, (s, v) => s.TranslateAuto = v);
         Caption(g, "They work even when Mukker isn't focused; pressing one again while the panel is open closes it — or, once you've edited the text in the panel, translates that instead.");
+        Toggle(g, "Copy the selected text to the clipboard", s => s.Translation.CopiesSelection, (s, v) => s.Translation.CopiesSelection = v);
         Toggle(g, "Copy the translation to the clipboard", s => s.Translation.CopiesResult, (s, v) => s.Translation.CopiesResult = v);
-        Caption(g, "A selection is read without copying it, so it never enters the clipboard or its history. Chromium-based browsers and Electron apps build their accessibility data only when asked, so the first press in such an app can take a second or two; apps that don't expose a selection get the clipboard text.");
+        Caption(g, "A selection is read through UI Automation (never a simulated Ctrl+C) and, unless switched off above, copied so it lands in the clipboard history beside its translation. Chromium-based browsers and Electron apps build their accessibility data only when asked, so the first press in such an app can take a second or two; apps that don't expose a selection get the clipboard text.");
+
+        var targets = Section(root, "Default target");
+        var languages = Enum.GetValues<TranslationLanguage>().Select(l => (l, l.Label())).ToArray();
+        Choice(targets, $"From {TranslationSourceLanguage.English.Label()}", languages, s => s.Translation.TargetFromEnglish, (s, v) => s.Translation.TargetFromEnglish = v);
+        Choice(targets, $"From {TranslationSourceLanguage.German.Label()}", languages, s => s.Translation.TargetFromGerman, (s, v) => s.Translation.TargetFromGerman = v);
+        Choice(targets, $"From {TranslationSourceLanguage.Hungarian.Label()}", languages, s => s.Translation.TargetFromHungarian, (s, v) => s.Translation.TargetFromHungarian = v);
+        Choice(targets, $"From {TranslationSourceLanguage.Other.Label()}", languages, s => s.Translation.TargetFromOther, (s, v) => s.Translation.TargetFromOther = v);
+        Caption(targets, "The default-language shortcut detects the text's language on this PC and translates it into the language chosen here. Text in a language not listed, or too short to tell, uses “Other languages”.");
 
         var panel = Section(root, "Panel");
         SliderRow(panel, "Width", TranslationSettings.PanelWidthRange.Min, TranslationSettings.PanelWidthRange.Max, 10,

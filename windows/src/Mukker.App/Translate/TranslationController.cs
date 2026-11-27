@@ -159,11 +159,21 @@ internal sealed class TranslationController
         _host.Settings.Changed += (_, _) => Application.Current?.Dispatcher.BeginInvoke(() => _panel?.ApplySettings());
     }
 
-    public void Request(TranslationLanguage language)
+    /// <summary>Whether the last hotkey/menu request was the default-language one, so pressing it again closes the panel.</summary>
+    private bool _lastRequestWasAuto;
+
+    /// <summary>
+    /// Translates the selection or the newest history text. A null <paramref name="language"/> is the default-language
+    /// shortcut: the target follows the source's detected language (<see cref="TranslationSettings.TargetForText"/>),
+    /// resolved once the text is known.
+    /// </summary>
+    public void Request(TranslationLanguage? language)
     {
         var now = DateTime.UtcNow;
         if ((now - _lastRequest).TotalMilliseconds < 200) return; // debounce key repeat
         _lastRequest = now;
+        var wasAuto = _lastRequestWasAuto;
+        _lastRequestWasAuto = language == null;
 
         if (_panel is { IsVisible: true } panel)
         {
@@ -173,7 +183,7 @@ internal sealed class TranslationController
                 TranslateDraft(language);
                 return;
             }
-            if (State?.Language == language)
+            if (language == null ? wasAuto : State?.Language == language)
             {
                 Close();
                 return;
@@ -210,14 +220,14 @@ internal sealed class TranslationController
     /// then translates what it found or falls back to history. The panel shows "Reading the selection…" without
     /// taking focus meanwhile, so the selection stays focused in the app.
     /// </summary>
-    private void AwaitSelection(int processId, string? processName, TranslationLanguage language)
+    private void AwaitSelection(int processId, string? processName, TranslationLanguage? language)
     {
         Cancel();
         var gen = _generation;
         Origin = TranslationOrigin.Selection;
         Draft = "";
         AppHost.Log($"translate: waiting for pid {processId} to build its accessibility tree");
-        SetState(new PanelState.Reading(language), activate: false);
+        SetState(new PanelState.Reading(language ?? FallbackTarget), activate: false);
         var deadline = DateTime.UtcNow + SelectionWakeTimeout;
         var busy = false;
         var timer = _selectionPoll = new DispatcherTimer { Interval = SelectionPollInterval };
@@ -243,8 +253,15 @@ internal sealed class TranslationController
     }
 
     /// <summary>The selection, unless it comes from an ignored app; otherwise the newest text in history.</summary>
-    private void TranslateSelectionOrLatest(TranslationLanguage language, SelectionReader.Selection? selection)
+    /// <summary>The default-language target before the text is known (reading, or a failure with nothing to send).</summary>
+    private TranslationLanguage FallbackTarget => _host.Settings.Current.Translation.TargetFromOther;
+
+    private TranslationLanguage TargetFor(TranslationLanguage? requested, string text) =>
+        requested ?? _host.Settings.Current.Translation.TargetForText(text);
+
+    private void TranslateSelectionOrLatest(TranslationLanguage? requested, SelectionReader.Selection? selection)
     {
+        var language = requested ?? FallbackTarget;
         var clip = _host.Settings.Current.Clipboard;
         if (selection?.ProcessName is { } proc && CapturePolicy.IsIgnoredApp(proc, clip))
         {
@@ -257,11 +274,14 @@ internal sealed class TranslationController
         {
             case SourceDecision.FromSelection s:
                 AppHost.Log("translate source: selection");
-                Translate(s.Text, language, TranslationOrigin.Selection);
+                // The user asked for a translated selection to be copied too, so the original sits in history
+                // beside its translation. Written directly — never a simulated Ctrl+C.
+                if (_host.Settings.Current.Translation.CopiesSelection) Paster.CopyText(s.Text);
+                Translate(s.Text, TargetFor(requested, s.Text), TranslationOrigin.Selection);
                 break;
             case SourceDecision.FromHistory h when !ClipText.IsBlank(h.Item.TextContent):
                 AppHost.Log("translate source: clipboard history");
-                Translate(h.Item.TextContent!, language, TranslationOrigin.History);
+                Translate(h.Item.TextContent!, TargetFor(requested, h.Item.TextContent!), TranslationOrigin.History);
                 break;
             case SourceDecision.SelectionTooLong t:
                 Fail(TranslationErrors.SelectionTooLong(t.Count, t.Limit), language, TranslationOrigin.Selection);
@@ -281,11 +301,11 @@ internal sealed class TranslationController
     }
 
     /// <summary>Translates the panel's source field — edited or not — into <paramref name="language"/>.</summary>
-    public void TranslateDraft(TranslationLanguage language)
+    public void TranslateDraft(TranslationLanguage? language)
     {
         var text = Draft;
         if (ClipText.IsBlank(text)) return;
-        Translate(text, language, IsDraftEdited ? TranslationOrigin.Edited : Origin);
+        Translate(text, TargetFor(language, text), IsDraftEdited ? TranslationOrigin.Edited : Origin);
     }
 
     /// <summary>Ctrl+Enter: the source field again, into the last request's language.</summary>

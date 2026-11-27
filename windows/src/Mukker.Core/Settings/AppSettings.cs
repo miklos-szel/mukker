@@ -1,5 +1,6 @@
 using System;
 using System.Text.Json.Serialization;
+using Mukker.Core.Translate;
 
 namespace Mukker.Core.Settings;
 
@@ -180,6 +181,26 @@ public sealed class TranslationSettings
 {
     public bool Enabled { get; set; } = true;
     public bool CopiesResult { get; set; } = true;
+    /// <summary>A translated selection is also put on the clipboard, so the original lands in history beside its translation.</summary>
+    public bool CopiesSelection { get; set; } = true;
+
+    /// <summary>The default-language shortcut's target per detected source language: Hungarian from English and German, German from Hungarian.</summary>
+    public TranslationLanguage TargetFromEnglish { get; set; } = TranslationLanguage.Hungarian;
+    public TranslationLanguage TargetFromGerman { get; set; } = TranslationLanguage.Hungarian;
+    public TranslationLanguage TargetFromHungarian { get; set; } = TranslationLanguage.German;
+    public TranslationLanguage TargetFromOther { get; set; } = TranslationLanguage.Hungarian;
+
+    public TranslationLanguage TargetFor(TranslationSourceLanguage source) => source switch
+    {
+        TranslationSourceLanguage.English => TargetFromEnglish,
+        TranslationSourceLanguage.German => TargetFromGerman,
+        TranslationSourceLanguage.Hungarian => TargetFromHungarian,
+        _ => TargetFromOther,
+    };
+
+    /// <summary>The target the default-language shortcut picks for <paramref name="text"/>.</summary>
+    public TranslationLanguage TargetForText(string text) => TargetFor(LanguageDetector.Detect(text));
+
     public TranslationBackend Backend { get; set; } = TranslationBackend.Codex;
     public string CodexPath { get; set; } = "";
     public string CodexModel { get; set; } = "";
@@ -232,6 +253,8 @@ public sealed class ShortcutSettings
     public KeyCombo? TranslateEnglish { get; set; } = new(KeyModifiers.Control | KeyModifiers.Shift, 0x45);
     public KeyCombo? TranslateHungarian { get; set; } = new(KeyModifiers.Control | KeyModifiers.Shift, 0x48);
     public KeyCombo? TranslateGerman { get; set; } = new(KeyModifiers.Control | KeyModifiers.Shift, 0x47);
+    /// <summary>Into the default target for the detected source language (Ctrl+Shift+T).</summary>
+    public KeyCombo? TranslateAuto { get; set; } = new(KeyModifiers.Control | KeyModifiers.Shift, 0x54);
 
     public static ShortcutSettings Defaults() => new();
 

@@ -98,8 +98,14 @@ scripts/vm.sh log
 
   Our synthetic input is tagged with `Native.MukkerInputTag` so the fast-append hook ignores it.
 - **Translate:**
-  - The source is the UIA selection, else history. Never a simulated Ctrl+C: it would put the
-    selection on the clipboard and trigger fast append.
+  - The source is the UIA selection, else history. Never a simulated Ctrl+C (it would trigger
+    fast append); a found selection is instead written with `Paster.CopyText`
+    (`TranslationSettings.CopiesSelection`, on by default, as on the Mac) so it lands in history.
+  - **Default-language shortcut** (Ctrl+Shift+T, `Shortcuts.TranslateAuto`) is
+    `TranslationController.Request(null)`: the target is resolved once the text is known —
+    `LanguageDetector.Detect` (Core, a stopword/letter scorer for en/de/hu, else `Other`; Windows has
+    no NaturalLanguage) → `TranslationSettings.TargetFor` (`TargetFrom*`, Hungarian from
+    English/German, German from Hungarian). While reading or on a failure `TargetFromOther` stands in.
   - **Chromium/Electron** (`Chrome_WidgetWin_*` windows) build their UIA tree only once a client
     asks. A first read that finds a focused element without a `TextPattern` in such a window returns
     `Waking`; the panel then shows "Reading the selection…" **without activating** (focus must stay

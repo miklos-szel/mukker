@@ -107,6 +107,8 @@ public sealed class AppHost : IDisposable
             () => Settings.Current.Translation.Enabled, () => Translation.Request(Core.Translate.TranslationLanguage.Hungarian)));
         HotKeys.Add(new("Translate to German", () => Settings.Current.Shortcuts.TranslateGerman,
             () => Settings.Current.Translation.Enabled, () => Translation.Request(Core.Translate.TranslationLanguage.German)));
+        HotKeys.Add(new("Translate to default language", () => Settings.Current.Shortcuts.TranslateAuto,
+            () => Settings.Current.Translation.Enabled, () => Translation.Request(null)));
         HotKeys.ReRegister();
 
         Monitor.Start();
@@ -169,6 +171,7 @@ public sealed class AppHost : IDisposable
                 case "translate-en": Translation.Request(Core.Translate.TranslationLanguage.English); break;
                 case "translate-hu": Translation.Request(Core.Translate.TranslationLanguage.Hungarian); break;
                 case "translate-de": Translation.Request(Core.Translate.TranslationLanguage.German); break;
+                case "translate-auto": Translation.Request(null); break;
                 case "dictation": DictationSvc.ToggleFromMenu(); break;
                 case "dictation-notice": DictationSvc.ShowNotice("Download Whisper Large v3 Turbo in Settings → Dictation first."); break;
                 case "dictate-file" when parts.Length > 1: DictateFileDebug.Run(parts[1], DictationEngine, Settings.Current.Dictation); break;

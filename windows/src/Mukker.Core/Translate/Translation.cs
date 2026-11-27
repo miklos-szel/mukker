@@ -8,6 +8,84 @@ namespace Mukker.Core.Translate;
 
 public enum TranslationLanguage { English, Hungarian, German }
 
+/// <summary>
+/// The source languages the default-language shortcut tells apart, each with its own target in Settings.
+/// <see cref="Other"/> covers everything else, and text too short or mixed to call.
+/// </summary>
+public enum TranslationSourceLanguage { English, German, Hungarian, Other }
+
+/// <summary>
+/// Detects English, German or Hungarian locally (nothing is sent anywhere) by scoring common function words
+/// and the letters only one of the three uses. Windows has no built-in recognizer like the Mac's NaturalLanguage,
+/// so this is deliberately small: it only has to pick among three languages, or say it can't.
+/// </summary>
+public static class LanguageDetector
+{
+    private static readonly HashSet<string> English = new(StringComparer.Ordinal)
+    {
+        "the", "and", "is", "are", "was", "were", "to", "of", "in", "that", "it", "for", "on", "with", "as", "this",
+        "be", "have", "has", "you", "not", "but", "at", "by", "from", "or", "an", "will", "would", "can", "please",
+        "we", "they", "he", "she", "what", "which", "there", "their", "been", "if", "do", "does", "my", "your",
+    };
+
+    private static readonly HashSet<string> German = new(StringComparer.Ordinal)
+    {
+        "der", "die", "das", "und", "ist", "nicht", "ich", "sie", "es", "zu", "den", "mit", "auf", "für", "ein",
+        "eine", "einen", "dem", "des", "von", "sich", "auch", "wird", "wurde", "bitte", "wir", "ihr", "aber", "noch",
+        "nach", "bei", "aus", "wie", "oder", "kann", "sind", "haben", "hat", "dass", "im", "zum", "zur", "gib",
+    };
+
+    private static readonly HashSet<string> Hungarian = new(StringComparer.Ordinal)
+    {
+        "a", "az", "és", "hogy", "nem", "is", "egy", "van", "volt", "meg", "de", "ez", "azt", "csak", "már",
+        "mint", "kell", "lesz", "még", "vagy", "ha", "nagyon", "itt", "ott", "mert", "kérlek", "köszönöm", "szia",
+        "igen", "minden", "mindenkinek", "nekem", "neked", "amit", "ami", "aki", "fel", "el", "ki", "be",
+    };
+
+    /// <summary>Common words of the other big European languages (French, Spanish, Italian, Portuguese, Dutch), which share accents with Hungarian.</summary>
+    private static readonly HashSet<string> Others = new(StringComparer.Ordinal)
+    {
+        "le", "la", "les", "des", "du", "et", "est", "une", "un", "que", "qui", "pour", "dans", "pas", "merci", "avec",
+        "el", "los", "las", "y", "es", "por", "con", "una", "para", "gracias", "il", "di", "che", "per", "sono",
+        "grazie", "não", "obrigado", "het", "een", "niet", "voor", "zijn", "dank",
+    };
+
+    public static TranslationSourceLanguage Detect(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return TranslationSourceLanguage.Other;
+        var lower = text.Length > 2000 ? text[..2000].ToLowerInvariant() : text.ToLowerInvariant();
+        double en = 0, de = 0, hu = 0, other = 0;
+        var words = Regex.Matches(lower, @"\p{L}+");
+        foreach (Match m in words)
+        {
+            var w = m.Value;
+            if (English.Contains(w)) en += 1;
+            if (German.Contains(w)) de += 1;
+            if (Hungarian.Contains(w)) hu += 1;
+            if (Others.Contains(w)) other += 1;
+        }
+        foreach (var c in lower)
+        {
+            switch (c)
+            {
+                case 'ő' or 'ű': hu += 2; break;
+                case 'á' or 'é' or 'í' or 'ó' or 'ú': hu += 0.5; break;
+                case 'ß' or 'ä': de += 2; break;
+                case 'ö' or 'ü': hu += 0.4; de += 0.4; break;
+            }
+        }
+        // Any letter outside the three alphabets (French è/ç, Spanish ñ, Cyrillic, …) counts against all of them.
+        var foreign = lower.Count(c => char.IsLetter(c) && c > 'z' && "áéíóúöüőűäß".IndexOf(c) < 0);
+        var sorted = new[] { en, de, hu }.OrderByDescending(x => x).ToArray();
+        var best = sorted[0];
+        if (best < 1 || other + 2 * foreign >= best) return TranslationSourceLanguage.Other;
+        if (best - sorted[1] < 0.5) return TranslationSourceLanguage.Other; // a tie isn't a call
+        return best == hu ? TranslationSourceLanguage.Hungarian
+            : best == de ? TranslationSourceLanguage.German
+            : TranslationSourceLanguage.English;
+    }
+}
+
 /// <summary>Where the translated text came from: the focused app's selection, the newest history entry, or the panel's edited source.</summary>
 public enum TranslationOrigin { Selection, History, Edited }
 
@@ -19,6 +97,14 @@ public static class TranslationText
         TranslationLanguage.Hungarian => "Hungarian",
         TranslationLanguage.German => "German",
         _ => l.ToString(),
+    };
+
+    public static string Label(this TranslationSourceLanguage l) => l switch
+    {
+        TranslationSourceLanguage.English => "English",
+        TranslationSourceLanguage.German => "German",
+        TranslationSourceLanguage.Hungarian => "Hungarian",
+        _ => "Other languages",
     };
 
     public static string Label(this TranslationBackend b) =>

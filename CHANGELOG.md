@@ -3,6 +3,14 @@
 All notable changes to Mukker are documented here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- **Windows: translate to a default language and copy the selection.** The Windows version gains
+  the default-language shortcut (**Ctrl+Shift+T**; Hungarian from English and German, German from
+  Hungarian, set in **Settings → Translate → Default target**), and a translated selection is
+  copied to the clipboard too, as on the Mac.
+
 ## [1.5.0] - 2026-11-27
 
 ### Added
