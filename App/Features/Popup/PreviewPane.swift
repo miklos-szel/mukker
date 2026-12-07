@@ -3,7 +3,9 @@ import SwiftUI
 
 struct PreviewPane: View {
     @EnvironmentObject var vm: PopupViewModel
-    @State private var justAdded = false
+    @State private var justAddedClipId: Int64?
+    @State private var flashTask: Task<Void, Never>?
+    @State private var loadedPreviewImage: (path: String, image: NSImage?)?
 
     var body: some View {
         Group {
@@ -31,29 +33,21 @@ struct PreviewPane: View {
             case .text:
                 if !ClipboardSettings.shared.plainTextPreview,
                    let rtfPath = item.richTextPath,
-                   FileManager.default.fileExists(atPath: rtfPath) {
+                   hasRTF(for: item, path: rtfPath) {
                     RichTextView(rtfPath: rtfPath)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
-                        textBody(textForClip(item))
+                        textBody(for: item, text: textForClip(item))
                             .font(.system(size: 13, design: .monospaced))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                             .padding()
                     }
+                    .id(item.id)
                 }
             case .image:
-                if let path = item.imagePath,
-                   let image = ClipThumbnailCache.shared.fullImage(forPath: path) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding()
-                } else {
-                    emptyState("Image not available")
-                }
+                imagePreview(for: item)
             case .file:
                 fileList(item)
             }
@@ -69,8 +63,55 @@ struct PreviewPane: View {
         }
     }
 
+    private func hasRTF(for item: ClipItem, path: String) -> Bool {
+        if let preview = vm.selectedPreview, preview.item.id == item.id {
+            return preview.hasRTFFile
+        }
+        return FileManager.default.fileExists(atPath: path)
+    }
+
+    @ViewBuilder
+    private func imagePreview(for item: ClipItem) -> some View {
+        if let path = item.imagePath {
+            Group {
+                if let loaded = loadedPreviewImage, loaded.path == path {
+                    if let image = loaded.image {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding()
+                    } else {
+                        emptyState("Image not available")
+                    }
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .task(id: path) {
+                if let cached = ClipThumbnailCache.shared.cachedFullImage(forPath: path) {
+                    loadedPreviewImage = (path, cached)
+                    return
+                }
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    ClipThumbnailCache.decodePreview(path: path)
+                }.value
+                guard !Task.isCancelled else { return }
+                if let decoded {
+                    ClipThumbnailCache.shared.storeFullImage(decoded, forPath: path)
+                }
+                loadedPreviewImage = (path, decoded)
+            }
+        } else {
+            emptyState("Image not available")
+        }
+    }
+
     @ViewBuilder
     private func addToSnippetsButton(_ item: ClipItem) -> some View {
+        let isFlashing = item.id != nil && justAddedClipId == item.id
         Menu {
             ForEach(SnippetCache.shared.collections) { col in
                 if col.id != nil {
@@ -80,9 +121,9 @@ struct PreviewPane: View {
             Divider()
             Button("New Collection…") { addClipToNewCollection(item) }
         } label: {
-            Image(systemName: justAdded ? "star.fill" : "star")
+            Image(systemName: isFlashing ? "star.fill" : "star")
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color.yellow)
+                .foregroundStyle(PopupTheme.star)
                 .padding(6)
                 .background(.thinMaterial, in: Circle())
         }
@@ -90,6 +131,7 @@ struct PreviewPane: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Add to snippets")
+        .accessibilityLabel("Add to snippets")
     }
 
     /// Asks for the snippet's name, then adds the clip to `collection`. Cancel
@@ -101,7 +143,7 @@ struct PreviewPane: View {
                 suggested: vm.suggestedSnippetName(for: item)) else { return }
         do {
             try vm.addClip(item, toCollectionId: cid, name: name)
-            flashAdded()
+            flashAdded(for: item.id)
         } catch {
             SnippetNamePrompt.showError(error)
         }
@@ -113,28 +155,37 @@ struct PreviewPane: View {
             suggestedSnippetName: vm.suggestedSnippetName(for: item)) else { return }
         do {
             try vm.addClip(item, toNewCollection: names.collection, snippetName: names.snippet)
-            flashAdded()
+            flashAdded(for: item.id)
         } catch {
             SnippetNamePrompt.showError(error)
         }
     }
 
-    private func flashAdded() {
-        justAdded = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { justAdded = false }
+    private func flashAdded(for clipId: Int64?) {
+        flashTask?.cancel()
+        justAddedClipId = clipId
+        flashTask = Task {
+            try? await Task.sleep(for: .seconds(1.2))
+            guard !Task.isCancelled else { return }
+            justAddedClipId = nil
+        }
     }
 
     private func fileList(_ item: ClipItem) -> some View {
-        let paths = (item.textContent ?? "").split(separator: "\n").map(String.init)
+        let paths = vm.selectedFilePaths.isEmpty
+            ? (item.textContent ?? "").split(separator: "\n").map(String.init)
+            : vm.selectedFilePaths
         return ScrollView {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(paths, id: \.self) { path in
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(paths.enumerated()), id: \.offset) { _, path in
                     HStack(spacing: 8) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                        Image(nsImage: Self.cachedFileIcon(for: path))
                             .resizable()
                             .frame(width: 18, height: 18)
                         Text((path as NSString).lastPathComponent)
                             .font(.system(size: 13))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         Spacer()
                     }
                 }
@@ -142,6 +193,21 @@ struct PreviewPane: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
         }
+        .id(item.id)
+    }
+
+    private static let fileIconCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 256
+        return c
+    }()
+
+    private static func cachedFileIcon(for path: String) -> NSImage {
+        let key = path as NSString
+        if let cached = fileIconCache.object(forKey: key) { return cached }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        fileIconCache.setObject(icon, forKey: key)
+        return icon
     }
 
     /// Full text of a text clip: resolved once per selection by the view model
@@ -154,20 +220,21 @@ struct PreviewPane: View {
     /// Renders preview text, optionally highlighting the active search query
     /// (gated by the `highlightSearchMatches` setting, off by default).
     @ViewBuilder
-    private func textBody(_ text: String) -> some View {
+    private func textBody(for item: ClipItem, text: String) -> some View {
         if ClipboardSettings.shared.highlightSearchMatches, !vm.query.isEmpty {
-            Text(Self.highlighted(text, query: vm.query))
+            Text(vm.highlightedText(for: item, text: text))
         } else {
             Text(text)
         }
     }
 
     /// Non-overlapping, case-insensitive matches of `query` in `text`, in order.
-    static func matchRanges(of query: String, in text: String) -> [Range<String.Index>] {
-        guard !query.isEmpty else { return [] }
+    static func matchRanges(of query: String, in text: String, maxMatches: Int = .max) -> [Range<String.Index>] {
+        guard !query.isEmpty, maxMatches > 0 else { return [] }
         var ranges: [Range<String.Index>] = []
         var searchRange = text.startIndex..<text.endIndex
-        while let r = text.range(of: query, options: .caseInsensitive, range: searchRange),
+        while ranges.count < maxMatches,
+              let r = text.range(of: query, options: .caseInsensitive, range: searchRange),
               !r.isEmpty {
             ranges.append(r)
             searchRange = r.upperBound..<text.endIndex
@@ -175,14 +242,15 @@ struct PreviewPane: View {
         return ranges
     }
 
-    /// `text` with every match of `query` highlighted. A single forward pass:
-    /// each match's position is reached by stepping on from the previous one,
-    /// in both the string and the attributed string, never from the start.
-    static func highlighted(_ text: String, query: String) -> AttributedString {
+    /// `text` with matches of `query` highlighted (optionally capped at
+    /// `maxMatches` so 1-char queries on large clips stay responsive). A single
+    /// forward pass: each match's position is reached by stepping on from the
+    /// previous one, in both the string and the attributed string.
+    static func highlighted(_ text: String, query: String, maxMatches: Int = .max) -> AttributedString {
         var attr = AttributedString(text)
         var textCursor = text.startIndex
         var attrCursor = attr.startIndex
-        for r in matchRanges(of: query, in: text) {
+        for r in matchRanges(of: query, in: text, maxMatches: maxMatches) {
             let aLower = attr.index(attrCursor,
                                     offsetByCharacters: text.distance(from: textCursor, to: r.lowerBound))
             let aUpper = attr.index(aLower,
@@ -204,11 +272,18 @@ struct PreviewPane: View {
                     .textSelection(.enabled)
                     .padding()
             }
+            .id(snip.id)
             Divider()
             HStack {
-                Text(snip.name).font(.system(size: 12, weight: .semibold))
+                Text(snip.name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 if let kw = snip.keyword, !kw.isEmpty {
-                    Text(kw).font(.system(size: 11, design: .monospaced)).foregroundStyle(.tint)
+                    Text(kw)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.tint)
+                        .lineLimit(1)
                 }
                 Spacer()
             }
@@ -224,8 +299,12 @@ struct PreviewPane: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: 56, height: 56)
-                .foregroundStyle(Color.yellow)
-            Text(col.name).font(.title2).fontWeight(.semibold)
+                .foregroundStyle(PopupTheme.star)
+            Text(col.name)
+                .font(.title2)
+                .fontWeight(.semibold)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
             Text("\(snippets.count) snippet\(snippets.count == 1 ? "" : "s")")
                 .foregroundStyle(.secondary)
             Text("Press Enter or → to open")
@@ -260,33 +339,31 @@ struct PreviewPane: View {
             }
             return "Image"
         case .file:
-            let count = (item.textContent ?? "").split(separator: "\n").count
+            let count = vm.selectedFilePaths.isEmpty
+                ? (item.textContent ?? "").split(separator: "\n").count
+                : vm.selectedFilePaths.count
             return "\(count) file\(count == 1 ? "" : "s")"
         }
     }
 
     private func dateLine(_ date: Date) -> String {
         let cal = Calendar.current
-        let time = Self.timeFormatter.string(from: date)
+        let time = Self.timeFormatter.formatter().string(from: date)
         if cal.isDateInToday(date) { return "Today \(time)" }
         if cal.isDateInYesterday(date) { return "Yesterday \(time)" }
-        return "\(Self.dateFormatter.string(from: date)) \(time)"
+        return "\(Self.dateFormatter.formatter().string(from: date)) \(time)"
     }
 
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
+    private static let timeFormatter = CachedDateFormatter { f in
         // Locale-aware (AM/PM or 24-hour), unlike a hardcoded "h:mm".
         f.dateStyle = .none
         f.timeStyle = .short
-        return f
-    }()
+    }
 
-    private static let dateFormatter: DateFormatter = {
-        let f = DateFormatter()
+    private static let dateFormatter = CachedDateFormatter { f in
         f.dateStyle = .medium
         f.timeStyle = .none
-        return f
-    }()
+    }
 
     private func emptyState(_ text: String) -> some View {
         VStack {

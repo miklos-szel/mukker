@@ -80,7 +80,11 @@ final class TranscriptionEngine {
         queue.async { loaded.unload() }
     }
 
-    private func scheduleUnload() {
+    /// Arms the configured idle-unload timer (or unloads immediately). Also
+    /// called when a pre-warmed recording is cancelled or dropped as too short.
+    func scheduleUnload() {
+        unloadTimer?.invalidate()
+        unloadTimer = nil
         let delay = DictationSettings.shared.unloadDelay
         switch delay {
         case .never: return
@@ -107,13 +111,17 @@ private final class Loaded: @unchecked Sendable {
         let start = Date()
         let native = try Model(path: DictationModelStore.url(for: model.file).path)
         let session = try native.session()
-        if model.needsLanguageDetector {
-            let detectorModel = try Model(path: DictationModelStore.url(for: DictationCatalog.languageDetector).path)
-            detector = try detectorModel.langIdSession()
-        }
         self.session = session
         modelID = model.id
         Log.dictation.info("loaded \(model.id, privacy: .public) on \(native.backend, privacy: .public) in \(Int(Date().timeIntervalSince(start) * 1000)) ms")
+        return session
+    }
+
+    private func ensureDetector() throws -> LangIdSession {
+        if let detector { return detector }
+        let detectorModel = try Model(path: DictationModelStore.url(for: DictationCatalog.languageDetector).path)
+        let session = try detectorModel.langIdSession()
+        detector = session
         return session
     }
 
@@ -127,7 +135,8 @@ private final class Loaded: @unchecked Sendable {
             // Too short to score (under 0.5 s) or any other detector hiccup:
             // fall back to the most-preferred language rather than failing.
             do {
-                hint = try detector?.run(samples, options: LangIdOptions(allowed: candidates.map(\.code))).code
+                let langId = try ensureDetector()
+                hint = try langId.run(samples, options: LangIdOptions(allowed: candidates.map(\.code))).code
             } catch {
                 Log.dictation.info("language detection skipped: \(String(describing: error), privacy: .public)")
             }

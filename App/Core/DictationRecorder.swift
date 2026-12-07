@@ -32,8 +32,12 @@ final class DictationRecorder {
     var onLevel: ((Float) -> Void)?
     /// Called on the main thread when `maxDuration` is reached.
     var onLimitReached: (() -> Void)?
+    /// Called on the main thread if CoreAudio resets the graph mid-recording
+    /// (e.g. Bluetooth headset switching profile or microphone unplugged).
+    var onInterrupted: (() -> Void)?
 
     private var engine: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
     private let buffer = SampleBuffer()
 
     var isRecording: Bool { engine != nil }
@@ -71,15 +75,29 @@ final class DictationRecorder {
         }
 
         let buffer = self.buffer
+        buffer.prepareCapacity(Int(Self.sampleRate) * 15)
         let maxSamples = Int(Self.sampleRate * Self.maxDuration)
         var lastLevelAt = 0.0
+        // Reused across tap callbacks on the audio thread so we don't allocate
+        // a fresh AVAudioPCMBuffer and intermediate `[Float]` per chunk.
+        let ratio = target.sampleRate / inputFormat.sampleRate
+        let initialCap = AVAudioFrameCount((Double(4096) * ratio).rounded(.up)) + 64
+        var reusableOut = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: initialCap)
+
         input.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] pcm, _ in
-            guard let converted = Self.convert(pcm, with: converter, to: target) else { return }
-            let reachedLimit = buffer.append(converted, limit: maxSamples)
+            let needed = AVAudioFrameCount((Double(pcm.frameLength) * ratio).rounded(.up)) + 32
+            if reusableOut == nil || (reusableOut?.frameCapacity ?? 0) < needed {
+                reusableOut = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: needed)
+            }
+            guard let out = reusableOut,
+                  let count = Self.convert(pcm, with: converter, into: out),
+                  let channel = out.floatChannelData?[0] else { return }
+            let slice = UnsafeBufferPointer(start: channel, count: count)
+            let reachedLimit = buffer.append(slice, limit: maxSamples)
             let now = ProcessInfo.processInfo.systemUptime
             if now - lastLevelAt >= 0.05 || reachedLimit {
                 lastLevelAt = now
-                let level = Self.rmsLevel(converted)
+                let level = Self.rmsLevel(slice)
                 RunLoop.main.perform(inModes: [.common]) {
                     MainActor.assumeIsolated {
                         guard let self, self.isRecording else { return }
@@ -98,6 +116,18 @@ final class DictationRecorder {
             throw RecorderError.engine(error.localizedDescription)
         }
         self.engine = engine
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in
+            RunLoop.main.perform(inModes: [.common]) {
+                MainActor.assumeIsolated {
+                    guard let self, self.isRecording else { return }
+                    self.stopEngine()
+                    self.buffer.reset()
+                    self.onInterrupted?()
+                }
+            }
+        }
     }
 
     /// Stops and returns everything recorded since `start`.
@@ -113,6 +143,10 @@ final class DictationRecorder {
     }
 
     private func stopEngine() {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+            self.configObserver = nil
+        }
         guard let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
@@ -122,10 +156,8 @@ final class DictationRecorder {
     // MARK: - Audio-thread helpers
 
     private nonisolated static func convert(_ pcm: AVAudioPCMBuffer, with converter: AVAudioConverter,
-                                            to format: AVAudioFormat) -> [Float]? {
-        let ratio = format.sampleRate / pcm.format.sampleRate
-        let capacity = AVAudioFrameCount((Double(pcm.frameLength) * ratio).rounded(.up)) + 32
-        guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+                                            into out: AVAudioPCMBuffer) -> Int? {
+        out.frameLength = 0
         var supplied = false
         var error: NSError?
         let status = converter.convert(to: out, error: &error) { _, outStatus in
@@ -137,14 +169,20 @@ final class DictationRecorder {
             outStatus.pointee = .haveData
             return pcm
         }
-        guard status != .error, let channel = out.floatChannelData?[0] else { return nil }
-        return Array(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
+        guard status != .error else { return nil }
+        return Int(out.frameLength)
     }
 
     /// RMS mapped onto a perceptual 0…1 scale (-50 dBFS … 0 dBFS).
     nonisolated static func rmsLevel(_ samples: [Float]) -> Float {
+        samples.withUnsafeBufferPointer(rmsLevel)
+    }
+
+    private nonisolated static func rmsLevel(_ samples: UnsafeBufferPointer<Float>) -> Float {
         guard !samples.isEmpty else { return 0 }
-        let mean = samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(samples.count)
+        var sum: Float = 0
+        for s in samples { sum += s * s }
+        let mean = sum / Float(samples.count)
         let db = 10 * log10(max(mean, 1e-10))
         return min(max((db + 50) / 50, 0), 1)
     }
@@ -155,8 +193,13 @@ private final class SampleBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Float] = []
 
+    func prepareCapacity(_ capacity: Int) {
+        lock.lock(); defer { lock.unlock() }
+        if samples.capacity < capacity { samples.reserveCapacity(capacity) }
+    }
+
     /// Returns true once `limit` samples are held (further audio is dropped).
-    func append(_ more: [Float], limit: Int) -> Bool {
+    func append(_ more: UnsafeBufferPointer<Float>, limit: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
         let room = limit - samples.count
         if room > 0 { samples.append(contentsOf: more.prefix(room)) }

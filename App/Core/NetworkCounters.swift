@@ -22,12 +22,27 @@ struct InterfaceCounters: Equatable, Codable {
 ///   also crosses the physical interface and would otherwise be counted twice.
 enum NetworkCounters {
     /// Current counters for every hardware interface, keyed by BSD name (`en0`).
-    static func sample(including names: Set<String>) -> [String: InterfaceCounters] {
+    /// Returns nil on a transient sysctl failure so callers can preserve their
+    /// previous baseline rather than wiping it.
+    static func sample(including names: Set<String>) -> [String: InterfaceCounters]? {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        var buffer: [UInt8] = []
         var length = 0
-        guard sysctl(&mib, UInt32(mib.count), nil, &length, nil, 0) == 0, length > 0 else { return [:] }
-        var buffer = [UInt8](repeating: 0, count: length)
-        guard sysctl(&mib, UInt32(mib.count), &buffer, &length, nil, 0) == 0 else { return [:] }
+        var succeeded = false
+        for _ in 0..<2 {
+            var needed = 0
+            guard sysctl(&mib, UInt32(mib.count), nil, &needed, nil, 0) == 0, needed > 0 else { return nil }
+            // Over-allocate slightly so a route/interface added between the two
+            // calls doesn't bounce with ENOMEM.
+            length = needed + max(256, needed / 4)
+            buffer = [UInt8](repeating: 0, count: length)
+            if sysctl(&mib, UInt32(mib.count), &buffer, &length, nil, 0) == 0 {
+                succeeded = true
+                break
+            }
+            if errno != ENOMEM { return nil }
+        }
+        guard succeeded else { return nil }
 
         var result: [String: InterfaceCounters] = [:]
         buffer.withUnsafeBytes { raw in

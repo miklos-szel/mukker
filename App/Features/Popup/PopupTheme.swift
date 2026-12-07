@@ -16,6 +16,10 @@ enum PopupTheme {
     static let secondaryText = color(light: white(0.45), dark: white(0.62))
     static let tertiaryText = color(light: white(0.55), dark: white(0.50))
     static let accent = color(light: rgb(0.50, 0.25, 0.90), dark: rgb(0.68, 0.50, 1.0))
+    /// Deeper amber in light mode so stars remain legible on white backgrounds.
+    static let star = color(light: rgb(0.85, 0.56, 0.0), dark: .systemYellow)
+    static let rowHover = color(light: NSColor.black.withAlphaComponent(0.05),
+                                dark: NSColor.white.withAlphaComponent(0.07))
     static let divider = color(light: NSColor.black.withAlphaComponent(0.10),
                                dark: NSColor.white.withAlphaComponent(0.12))
     static let breadcrumbBackground = color(light: NSColor.black.withAlphaComponent(0.04),

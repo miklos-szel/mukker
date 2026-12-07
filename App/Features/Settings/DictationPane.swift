@@ -12,6 +12,7 @@ struct DictationPane: View {
     @State private var microphones: [AudioDevices.Device] = []
     @State private var testRecorder: DictationRecorder?
     @State private var testLevel: Float = 0
+    @State private var testError: String?
 
     var body: some View {
         Form {
@@ -39,6 +40,9 @@ struct DictationPane: View {
         .formStyle(.grouped)
         .onAppear { microphones = AudioDevices.inputDevices() }
         .onDisappear(perform: stopTest)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+            stopTest()
+        }
     }
 
     // MARK: - Shortcut
@@ -157,6 +161,11 @@ struct DictationPane: View {
                     }
                 }
             }
+            if let testError {
+                Text(testError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
         } header: {
             Text("Microphone")
         } footer: {
@@ -164,22 +173,32 @@ struct DictationPane: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .onChange(of: settings.microphoneUID) { _ in
+        .onChange(of: settings.microphoneUID) { _, _ in
             if testRecorder != nil { stopTest(); startTest() }
         }
     }
 
     private func startTest() {
+        testError = nil
         guard PermissionsService.shared.hasMicrophonePermission else {
-            Task { _ = await PermissionsService.shared.ensureMicrophone() }
+            Task {
+                if await PermissionsService.shared.ensureMicrophone() {
+                    startTest()
+                }
+            }
             return
         }
         let recorder = DictationRecorder()
         recorder.onLevel = { testLevel = $0 }
+        recorder.onInterrupted = {
+            stopTest()
+            testError = "Audio device changed — microphone test stopped."
+        }
         do {
             try recorder.start(deviceUID: settings.microphoneUID)
             testRecorder = recorder
         } catch {
+            testError = error.localizedDescription
             Log.dictation.error("microphone test failed: \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -221,7 +240,15 @@ struct DictationPane: View {
             Toggle("Play sounds", isOn: $settings.soundsEnabled)
             if settings.soundsEnabled {
                 LabeledContent("Volume") {
-                    Slider(value: $settings.soundVolume, in: 0...1).frame(width: 160)
+                    HStack(spacing: 8) {
+                        Slider(value: $settings.soundVolume, in: 0...1)
+                            .frame(width: 150)
+                            .accessibilityLabel("Dictation sound volume")
+                        Text("\(Int((settings.soundVolume * 100).rounded()))%")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 48, alignment: .trailing)
+                    }
                 }
             }
             Toggle("Add a space after the text", isOn: $settings.appendTrailingSpace)
@@ -240,26 +267,30 @@ private struct ModelRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                .onTapGesture(perform: select)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(model.name).fontWeight(.medium)
-                    if model.id == DictationCatalog.defaultModelID {
-                        Text("Default").font(.caption2).foregroundStyle(.secondary)
+            Button(action: select) {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(model.name).fontWeight(.medium)
+                            if model.id == DictationCatalog.defaultModelID {
+                                Text("Default").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text("\(model.summary) \(Self.size(model.file.byteSize)).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if case .failed(let message) = store.phase(for: model) {
+                            Text(message).font(.caption).foregroundStyle(.red)
+                        }
                     }
                 }
-                Text("\(model.summary) \(Self.size(model.file.byteSize)).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if case .failed(let message) = store.phase(for: model) {
-                    Text(message).font(.caption).foregroundStyle(.red)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
-            .onTapGesture(perform: select)
-            Spacer()
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
             trailing
         }
     }

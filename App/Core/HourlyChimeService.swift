@@ -114,8 +114,8 @@ final class HourlyChimeService: ObservableObject {
             return
         }
 
-        let timer = Timer(fire: fireDate, interval: 0, repeats: false) { _ in
-            MainActor.assumeIsolated { [weak self] in self?.fire() }
+        let timer = Timer(fire: fireDate, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.fire() }
         }
         // `.common` so it still fires while a menu is open.
         RunLoop.main.add(timer, forMode: .common)
@@ -151,6 +151,7 @@ final class HourlyChimeService: ObservableObject {
             NSSound.beep()
             return
         }
+        sound.stop()
         sound.playbackDeviceIdentifier = AudioDevices.defaultOutputDeviceUID()
         playing = sound
         sound.play()

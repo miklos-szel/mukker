@@ -7,7 +7,7 @@ enum AppPaths {
 
     // MARK: - Clipboard / snippets storage
 
-    static var supportDirectory: URL {
+    static let supportDirectory: URL = {
         let fm = FileManager.default
         let base = try! fm.url(for: .applicationSupportDirectory,
                                in: .userDomainMask,
@@ -16,34 +16,32 @@ enum AppPaths {
         let dir = base.appendingPathComponent(Branding.supportFolderName, isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: privateDirectoryAttributes)
         return dir
-    }
+    }()
 
-    static var databaseURL: URL {
-        supportDirectory.appendingPathComponent(Branding.databaseFileName)
-    }
+    static let databaseURL: URL = supportDirectory.appendingPathComponent(Branding.databaseFileName)
 
-    static var imagesDirectory: URL {
+    static let imagesDirectory: URL = {
         let dir = supportDirectory.appendingPathComponent("images", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                  attributes: privateDirectoryAttributes)
         return dir
-    }
+    }()
 
-    static var richTextDirectory: URL {
+    static let richTextDirectory: URL = {
         let dir = supportDirectory.appendingPathComponent("richtext", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                  attributes: privateDirectoryAttributes)
         return dir
-    }
+    }()
 
     /// Downloaded speech-to-text models (Dictation). Large files, but only a
     /// handful, so the launch-time permission walk stays cheap.
-    static var modelsDirectory: URL {
+    static let modelsDirectory: URL = {
         let dir = supportDirectory.appendingPathComponent("models", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                  attributes: privateDirectoryAttributes)
         return dir
-    }
+    }()
 
     // MARK: - Permissions
     //

@@ -63,10 +63,26 @@ final class CaptureSettings: ObservableObject {
     /// Whether debug-only menu items (e.g. "Open Sample Editor") are shown.
     @Published var enableDebugMenu: Bool { didSet { defaults.set(enableDebugMenu, forKey: K.debugMenu) } }
 
+    /// Safe bounds for `scrollMaxHeight` (in pixels).
+    nonisolated static let scrollMaxHeightRange = 1_000...100_000
+
     /// Scrolling-capture limits. `scrollMaxHeight` caps the stitched image; speed
     /// (0…1) maps to the settle delay between scroll steps.
-    @Published var scrollMaxHeight: Int { didSet { defaults.set(scrollMaxHeight, forKey: K.scrollMax) } }
+    @Published var scrollMaxHeight: Int {
+        didSet {
+            let clamped = Self.clampScrollMaxHeight(scrollMaxHeight)
+            if scrollMaxHeight != clamped {
+                scrollMaxHeight = clamped
+                return
+            }
+            defaults.set(clamped, forKey: K.scrollMax)
+        }
+    }
     @Published var scrollSpeed: Double { didSet { defaults.set(scrollSpeed, forKey: K.scrollSpeed) } }
+
+    nonisolated static func clampScrollMaxHeight(_ value: Int) -> Int {
+        min(max(value, scrollMaxHeightRange.lowerBound), scrollMaxHeightRange.upperBound)
+    }
 
     /// Seconds to wait after each scroll step for the content to settle/render.
     var scrollSettleDelay: TimeInterval { 0.30 - 0.22 * scrollSpeed }
@@ -94,7 +110,7 @@ final class CaptureSettings: ObservableObject {
         canvasPadding = defaults.object(forKey: K.canvasPadding) as? Double ?? 24
         enableDebugMenu = defaults.bool(forKey: K.debugMenu)
         toolShortcuts = defaults.dictionary(forKey: K.toolKeys) as? [String: String] ?? [:]
-        scrollMaxHeight = defaults.object(forKey: K.scrollMax) as? Int ?? 20_000
+        scrollMaxHeight = Self.clampScrollMaxHeight(defaults.object(forKey: K.scrollMax) as? Int ?? 20_000)
         scrollSpeed = defaults.object(forKey: K.scrollSpeed) as? Double ?? 0.6
     }
 

@@ -7,9 +7,14 @@ final class Paster {
     static let shared = Paster()
 
     /// Paste a clip item. Falls back to copy-only if Accessibility is not trusted.
+    /// Pass `plainText: true` (⌘⇧V) to strip formatting while still suppressing
+    /// re-capture and honouring `moveToTopOnUse`.
     @MainActor
-    func paste(_ item: ClipItem, autoPaste: Bool = true) {
-        writeToPasteboard(item)
+    func paste(_ item: ClipItem, autoPaste: Bool = true, plainText: Bool = false) {
+        guard writeToPasteboard(item, plainText: plainText) else {
+            Log.paste.notice("Skipping paste; item payload is unavailable")
+            return
+        }
         // The item is already in history; don't let the monitor's next poll record
         // our own write as a fresh copy. Must come *after* the write: it snapshots the
         // pasteboard's current change count, and on the main thread no poll can run
@@ -29,19 +34,30 @@ final class Paster {
     @MainActor
     private func moveToTopIfNeeded(_ item: ClipItem) {
         guard ClipboardSettings.shared.moveToTopOnUse, let id = item.id else { return }
-        try? ClipboardRepository().bumpLastUsed(id: id)
-        ClipboardCache.shared.bumpLastUsed(id: id)
+        do {
+            try ClipboardRepository().bumpLastUsed(id: id)
+            ClipboardCache.shared.bumpLastUsed(id: id)
+        } catch {
+            Log.paste.error("Failed to bump lastUsedAt for id=\(id): \(error.localizedDescription)")
+        }
     }
 
-    /// Paste a snippet content as text.
+    /// Paste a snippet or dictated text. Set `reactivate: false` when the user
+    /// is already focused in the target app (e.g. dictation overlay never took focus).
     @MainActor
-    func pasteText(_ text: String, autoPaste: Bool = true) {
+    func pasteText(_ text: String, autoPaste: Bool = true, reactivate: Bool = true) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
         guard autoPaste else { return }
         guard PermissionsService.shared.hasAccessibilityPermission else { return }
-        reactivateAndSendCommandV()
+        if reactivate {
+            reactivateAndSendCommandV()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                self.sendCommandV()
+            }
+        }
     }
 
     /// Brings the previously active app back and sends it ⌘V.
@@ -54,37 +70,43 @@ final class Paster {
         }
     }
 
-    private func writeToPasteboard(_ item: ClipItem) {
+    @discardableResult
+    private func writeToPasteboard(_ item: ClipItem, plainText: Bool) -> Bool {
         let pb = NSPasteboard.general
-        pb.clearContents()
         switch item.kind {
         case .text:
+            let rtfData: Data? = plainText ? nil : item.richTextPath.flatMap {
+                try? Data(contentsOf: URL(fileURLWithPath: $0))
+            }
+            guard rtfData != nil || item.textContent != nil else { return false }
+            pb.clearContents()
             // Rich items write RTF (for formatting-aware apps) plus a plain fallback.
-            if let rtfPath = item.richTextPath,
-               let rtf = try? Data(contentsOf: URL(fileURLWithPath: rtfPath)) {
+            if let rtf = rtfData {
                 pb.setData(rtf, forType: .rtf)
             }
             if let txt = item.textContent {
                 pb.setString(txt, forType: .string)
             }
+            return true
         case .image:
-            if let path = item.imagePath,
-               let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
-                pb.setData(data, forType: .png)
-                if let image = NSImage(data: data),
-                   let tiff = image.tiffRepresentation {
-                    pb.setData(tiff, forType: .tiff)
-                }
+            guard let path = item.imagePath,
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return false }
+            pb.clearContents()
+            pb.setData(data, forType: .png)
+            if let image = NSImage(data: data),
+               let tiff = image.tiffRepresentation {
+                pb.setData(tiff, forType: .tiff)
             }
+            return true
         case .file:
-            if let joined = item.textContent {
-                let urls = joined
-                    .split(separator: "\n")
-                    .map { URL(fileURLWithPath: String($0)) as NSURL }
-                if !urls.isEmpty {
-                    pb.writeObjects(urls)
-                }
-            }
+            guard let joined = item.textContent else { return false }
+            let urls = joined
+                .split(separator: "\n")
+                .map { URL(fileURLWithPath: String($0)) as NSURL }
+            guard !urls.isEmpty else { return false }
+            pb.clearContents()
+            pb.writeObjects(urls)
+            return true
         }
     }
 

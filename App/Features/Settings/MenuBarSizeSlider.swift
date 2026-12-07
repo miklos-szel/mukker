@@ -17,11 +17,12 @@ struct MenuBarSizeSlider: View {
                 } maximumValueLabel: {
                     Image(systemName: "textformat.size.larger")
                 }
-                .frame(width: 180)
-                Text("\(Int(settings.menuBarGlyphHeight)) pt")
-                    .monospacedDigit()
+                .frame(width: 150)
+                .accessibilityLabel("Menu bar size")
+                Text("\(Int(settings.menuBarGlyphHeight.rounded())) pt")
+                    .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .frame(width: 40, alignment: .trailing)
+                    .frame(width: 48, alignment: .trailing)
             }
         }
     }

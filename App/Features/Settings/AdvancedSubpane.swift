@@ -9,6 +9,7 @@ struct AdvancedSubpane: View {
     @State private var showAddExtension = false
     @State private var draftExtName = ""
     @State private var draftExtID = ""
+    @State private var addExtensionError: String?
 
     var body: some View {
         Section {
@@ -82,6 +83,7 @@ struct AdvancedSubpane: View {
                 Button("Add extension", systemImage: "plus") {
                     draftExtName = ""
                     draftExtID = ""
+                    addExtensionError = nil
                     showAddExtension = true
                 }
                 .labelStyle(.iconOnly)
@@ -118,27 +120,46 @@ struct AdvancedSubpane: View {
             TextField("Name", text: $draftExtName)
             TextField("Extension ID", text: $draftExtID)
                 .font(.system(.body, design: .monospaced))
+                .onChange(of: draftExtID) { _, _ in addExtensionError = nil }
+            if let addExtensionError {
+                Text(addExtensionError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { showAddExtension = false }
                     .keyboardShortcut(.cancelAction)
                 Button("Add", action: addExtension)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(draftExtName.trimmingCharacters(in: .whitespaces).isEmpty
-                              || draftExtID.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(draftExtName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || Self.normalizedExtensionID(draftExtID).isEmpty)
             }
         }
         .padding(20)
         .frame(width: 420)
     }
 
+    /// Accepts either a bare extension ID or a pasted `chrome-extension://<id>/…` URL.
+    private static func normalizedExtensionID(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let prefix = "chrome-extension://"
+        if s.hasPrefix(prefix) {
+            s = String(s.dropFirst(prefix.count))
+        }
+        if let slash = s.firstIndex(of: "/") {
+            s = String(s[..<slash])
+        }
+        return s
+    }
+
     private func addExtension() {
-        let id = draftExtID.trimmingCharacters(in: .whitespaces)
-        let name = draftExtName.trimmingCharacters(in: .whitespaces)
+        let id = Self.normalizedExtensionID(draftExtID)
+        let name = draftExtName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty, !name.isEmpty else { return }
         var list = settings.passwordManagerExtensions
         guard !list.contains(where: { $0.extensionID == id }) else {
-            showAddExtension = false
+            addExtensionError = "That extension ID is already in the list."
             return
         }
         list.append(PasswordManagerExtension(extensionID: id, displayName: name))

@@ -224,9 +224,10 @@ point is a plain AppKit `App/App/main.swift`.
   `ActionMenuItem`; glyphs come from `KeyCombo.nsKeyEquivalent`, and a status menu's key
   equivalents only fire while the menu is open, so they advertise the global hotkey rather than
   competing with it.
-- **Settings:** one `TabView` (`Features/Settings/SettingsWindow.swift`) — `ClipboardPane`,
-  `CapturePane`, `KeepAwakePane`, `WindowTilingPane`, `CalendarPane`, `NetworkPane`, `MousePane`, `TranslatePane`,
-  `DictationPane`, `HotkeysPane`, `PermissionsPane`, `AboutPane`. The first nine are per-feature-set; the last three are shared. Add a
+- **Settings:** one `NavigationSplitView` left sidebar (`Features/Settings/SettingsWindow.swift`)
+  grouped into *Features* (`ClipboardPane`, `CapturePane`, `KeepAwakePane`, `WindowTilingPane`,
+  `CalendarPane`, `NetworkPane`, `MousePane`, `TranslatePane`, `DictationPane`) and *General*
+  (`HotkeysPane`, `PermissionsPane`, `AboutPane`). Add a
   feature-specific setting to its own pane, not to the shared ones. (`WindowTilingPane` keeps its
   four shortcut recorders next to its on/off switch rather than in `HotkeysPane`, since the switch
   is what decides whether they exist, and `TranslatePane`/`DictationPane` do the same with theirs — but *not* the Accessibility grant it needs: permissions are
@@ -336,8 +337,8 @@ clipboard prefs. It is a `@MainActor ObservableObject` backed by computed proper
   differs — taken after delivery on the run loop, since `objectWillChange` fires before the
   write. **Sidecar files** (image PNGs, RTFs) are removed by the repository itself on every
   deletion path — keep it that way; deleting rows without their files leaks disk.
-- `FastAppendService` installs a global ⌘C monitor; a double-tap within 0.5 s appends the copied
-  text onto the previous text item, optionally writing the merged result back to the pasteboard
+- `FastAppendService` installs a global ⌘C monitor only while `fastAppendEnabled` is on; a double-tap within 0.5 s appends the copied
+  text onto the previous text item, removes the unmerged transient second-copy fragment from history, and optionally writes the merged result back to the pasteboard
   (calling `ClipboardMonitor.suppressNextChange()` so we don't re-capture our own write). It goes
   through the same `shouldRecord` policy and `keepText` gate, and merges only when the newest
   text item's hash is the copied text (otherwise the monitor hasn't recorded it and the merge

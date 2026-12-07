@@ -9,6 +9,7 @@ final class ClipboardMonitor {
     private let pollInterval: TimeInterval = 0.2
     private var timer: Timer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
+    private var isProcessingTick = false
 
     init(repository: ClipboardRepository = ClipboardRepository()) {
         self.repository = repository
@@ -38,6 +39,13 @@ final class ClipboardMonitor {
         lastChangeCount = NSPasteboard.general.changeCount
     }
 
+    /// Immediately checks the pasteboard (used by FastAppendService so a
+    /// double-⌘C merge never races against the 200 ms poll interval).
+    @MainActor
+    func pollNow() {
+        tickOnMain()
+    }
+
     private func tick() {
         // The timer fires on RunLoop.main, so we're on the main thread.
         MainActor.assumeIsolated {
@@ -47,6 +55,12 @@ final class ClipboardMonitor {
 
     @MainActor
     private func tickOnMain() {
+        // WebKit's HTML-to-RTF importer runs a nested main run loop; guard
+        // against re-entering from the `.common`-mode poll timer mid-capture.
+        guard !isProcessingTick else { return }
+        isProcessingTick = true
+        defer { isProcessingTick = false }
+
         let pb = NSPasteboard.general
         let count = pb.changeCount
         guard count != lastChangeCount else { return }
@@ -303,7 +317,8 @@ final class ClipboardMonitor {
 
     @MainActor
     private func captureFiles(pb: NSPasteboard, sourceApp: String?) {
-        guard let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL],
+        guard let urls = pb.readObjects(forClasses: [NSURL.self],
+                                        options: [.urlReadingFileURLsOnly: true]) as? [URL],
               !urls.isEmpty else { return }
         let paths = urls.map(\.path)
         let joined = paths.joined(separator: "\n")
@@ -360,9 +375,8 @@ final class ClipboardMonitor {
                 let trimmed = try repository.trim(to: ClipboardSettings.shared.maxHistoryItems)
                 // The repository deleted the rows and their files; the cache must
                 // not keep offering them (pasting one would write nothing).
-                for victim in trimmed {
-                    if let victimID = victim.id { ClipboardCache.shared.remove(id: victimID) }
-                }
+                let trimmedIDs = Set(trimmed.compactMap(\.id))
+                if !trimmedIDs.isEmpty { ClipboardCache.shared.remove(ids: trimmedIDs) }
                 ForeverHistoryArchive.archive(trimmed)
             } else if let existing = try repository.fetchOne(contentHash: item.contentHash) {
                 handleDuplicate(existing, label: label, richText: duplicateRichText)

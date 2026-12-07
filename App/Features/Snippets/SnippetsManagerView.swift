@@ -64,7 +64,8 @@ final class SnippetsManagerViewModel: ObservableObject {
     func reload() {
         do {
             collections = try repo.allCollections()
-            if selectedCollectionId == nil {
+            if selectedCollectionId == nil
+                || !collections.contains(where: { $0.id == selectedCollectionId }) {
                 selectedCollectionId = collections.first?.id
             }
             reloadSnippets()
@@ -213,6 +214,57 @@ final class SnippetsManagerViewModel: ObservableObject {
         } catch {
             errorMessage = "Import failed: \(error.localizedDescription)"
             return nil
+        }
+    }
+
+    /// Parses a `.alfredsnippets` bundle off the main actor, then commits to
+    /// SQLite and refreshes caches on `@MainActor`.
+    func importSnippetBundleAsync(url: URL) {
+        let repo = self.repo
+        Task {
+            do {
+                let parsed = try await Task.detached(priority: .userInitiated) {
+                    try SnippetBundleImporter().parse(url: url)
+                }.value
+                let snippets = parsed.snippets.map {
+                    (name: $0.name, keyword: $0.keyword, content: $0.content, uid: $0.uid)
+                }
+                let c = try await Task.detached(priority: .userInitiated) {
+                    try repo.importCollection(
+                        name: parsed.name,
+                        keywordPrefix: parsed.keywordPrefix,
+                        keywordSuffix: parsed.keywordSuffix,
+                        snippets: snippets
+                    )
+                }.value
+                snippetCache.loadAll()
+                reload()
+                selectedCollectionId = c.id
+                let summary = SnippetImportSummary(collectionNames: [c.name], snippetCount: snippets.count)
+                notice = SnippetsManagerNotice(title: "Import Complete", message: summary.message)
+            } catch {
+                errorMessage = "Import failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Parses and imports a Mukker JSON export off the main actor, then refreshes caches.
+    func importFromMukkerAsync(url: URL) {
+        let repo = self.repo
+        Task {
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try MukkerImporter(repository: repo).importFileWithSummary(at: url)
+                }.value
+                snippetCache.loadAll()
+                reload()
+                if let first = result.collections.first?.id { selectedCollectionId = first }
+                let summary = SnippetImportSummary(collectionNames: result.collections.map(\.name),
+                                                   snippetCount: result.snippetCount)
+                notice = SnippetsManagerNotice(title: "Import Complete", message: summary.message)
+            } catch {
+                errorMessage = "Import failed: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -378,7 +430,7 @@ struct SnippetsManagerView: View {
                             if let kw = snip.keyword, !kw.isEmpty {
                                 Text(kw).font(.caption).foregroundStyle(.tint)
                             }
-                            Text(snip.content.prefix(80))
+                            Text(Self.previewLine(snip.content))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -480,9 +532,9 @@ struct SnippetsManagerView: View {
         panel.allowedContentTypes = asBundle ? [Self.bundleType] : Self.nativeTypes
         guard panel.runModal() == .OK, let url = panel.url else { return }
         if asBundle {
-            vm.importSnippetBundle(url: url)
+            vm.importSnippetBundleAsync(url: url)
         } else {
-            vm.importFromMukker(url: url)
+            vm.importFromMukkerAsync(url: url)
         }
     }
 
@@ -496,10 +548,18 @@ struct SnippetsManagerView: View {
         panel.allowedContentTypes = [Self.bundleType] + Self.nativeTypes
         guard panel.runModal() == .OK, let url = panel.url else { return }
         if url.pathExtension.lowercased() == "alfredsnippets" {
-            vm.importSnippetBundle(url: url)
+            vm.importSnippetBundleAsync(url: url)
         } else {
-            vm.importFromMukker(url: url)
+            vm.importFromMukkerAsync(url: url)
         }
+    }
+
+    /// Collapses leading/embedded newlines so snippets starting with a blank
+    /// line don't show an empty preview row.
+    private static func previewLine(_ content: String) -> String {
+        let slice = content.prefix(160)
+        return slice.split(whereSeparator: { $0.isNewline || $0.isWhitespace })
+            .joined(separator: " ")
     }
 
     private func exportPanel(allCollections: Bool) {
@@ -550,9 +610,14 @@ struct CollectionRow: View {
                     }
             } else {
                 Text(collection.name)
-                    .onTapGesture(count: 2, perform: onBeginRename)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
             Spacer()
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            if !isEditing { onBeginRename() }
         }
     }
 }

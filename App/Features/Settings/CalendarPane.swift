@@ -12,8 +12,7 @@ struct CalendarPane: View {
     @ObservedObject private var events = CalendarEventsService.shared
     @State private var hasCalendarAccess = false
     @State private var calendars: [EKCalendar] = []
-
-    private let pollTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    @State private var sounds: [String] = []
 
     var body: some View {
         Form {
@@ -29,9 +28,11 @@ struct CalendarPane: View {
 
                     if settings.menuBarFormat == .custom {
                         LabeledContent("Format") {
-                            TextField("", text: $settings.customDateFormat)
+                            TextField("Format pattern", text: $settings.customDateFormat)
+                                .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 160)
+                                .accessibilityLabel("Custom date format")
                         }
                     }
 
@@ -65,9 +66,16 @@ struct CalendarPane: View {
             Section {
                 Toggle("List the selected day's events", isOn: $settings.showsEvents)
 
-                Stepper(value: $settings.maxEventsShown,
-                        in: 1...CalendarSettings.maximumEventsShown) {
-                    LabeledContent("Show at most", value: "\(settings.maxEventsShown) events")
+                LabeledContent("Show at most") {
+                    HStack(spacing: 8) {
+                        Text("\(settings.maxEventsShown) \(settings.maxEventsShown == 1 ? "event" : "events")")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        Stepper("", value: $settings.maxEventsShown,
+                                in: 1...CalendarSettings.maximumEventsShown)
+                            .labelsHidden()
+                            .accessibilityLabel("Maximum events shown")
+                    }
                 }
                 .disabled(!settings.showsEvents)
             } header: {
@@ -86,12 +94,17 @@ struct CalendarPane: View {
 
                 LabeledContent("Sound") {
                     HStack(spacing: 8) {
-                        Picker("", selection: $settings.hourlyChimeSound) {
+                        Picker("Chime sound", selection: $settings.hourlyChimeSound) {
                             ForEach(sounds, id: \.self) { Text($0).tag($0) }
+                            if !sounds.isEmpty && !sounds.contains(settings.hourlyChimeSound) {
+                                Text("\(settings.hourlyChimeSound) (missing)")
+                                    .tag(settings.hourlyChimeSound)
+                            }
                         }
                         .labelsHidden()
                         .frame(width: 160)
                         .disabled(!settings.hourlyChimeEnabled)
+                        .accessibilityLabel("Hourly chime sound")
 
                         Button("Test") { HourlyChimeService.shared.chimeNow() }
                     }
@@ -149,30 +162,18 @@ struct CalendarPane: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear {
-            refresh()
-            rescanSounds()
+        .task {
+            let scanned = await Task.detached(priority: .utility) {
+                HourlyChimeService.availableSounds
+            }.value
+            if !Task.isCancelled { sounds = scanned }
         }
-        .onReceive(pollTimer) { _ in refresh() }
-    }
-
-    /// The sound catalogue is a directory listing, so it is not re-read on every
-    /// init of this view (each parent re-render): it is scanned once per launch
-    /// and again each time the pane appears, so a sound added meanwhile shows up.
-    @State private var sounds: [String] = CalendarPane.cachedSounds()
-    private static var soundCatalogue: [String]?
-
-    private static func cachedSounds() -> [String] {
-        if let soundCatalogue { return soundCatalogue }
-        let scanned = HourlyChimeService.availableSounds
-        soundCatalogue = scanned
-        return scanned
-    }
-
-    private func rescanSounds() {
-        let scanned = HourlyChimeService.availableSounds
-        Self.soundCatalogue = scanned
-        if scanned != sounds { sounds = scanned }
+        .task {
+            while !Task.isCancelled {
+                refresh()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 
     /// "9 AM" or "09:00", whichever the user's region uses.

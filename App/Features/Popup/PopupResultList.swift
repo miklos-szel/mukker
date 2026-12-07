@@ -73,6 +73,7 @@ struct PopupRow: View {
     let isSelected: Bool
     let onTap: () -> Void
     let onActivate: () -> Void
+    @State private var isHovered = false
 
     var body: some View {
         HStack(spacing: 9) {
@@ -105,16 +106,21 @@ struct PopupRow: View {
                         startPoint: .top,
                         endPoint: .bottom
                     )
+                } else if isHovered {
+                    PopupTheme.rowHover
                 }
             }
         )
         .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
         // A count-1 tap gesture after a count-2 one makes SwiftUI wait out the
         // double-click interval before selecting. Selecting simultaneously
         // instead makes a single click instant; a double click selects (again,
         // a no-op) and activates exactly once via the count-2 gesture.
         .onTapGesture(count: 2) { onActivate() }
         .simultaneousGesture(TapGesture().onEnded { onTap() })
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var titleWeight: Font.Weight {
@@ -154,13 +160,13 @@ struct PopupRow: View {
                 .resizable()
                 .scaledToFit()
                 .padding(2)
-                .foregroundStyle(isSelected ? Color.white : Color.yellow)
+                .foregroundStyle(isSelected ? Color.white : PopupTheme.star)
         case .snippet:
             Image(systemName: "star.fill")
                 .resizable()
                 .scaledToFit()
                 .padding(4)
-                .foregroundStyle(isSelected ? Color.white : Color.yellow)
+                .foregroundStyle(isSelected ? Color.white : PopupTheme.star)
         case .clip(let item):
             switch item.kind {
             case .text:

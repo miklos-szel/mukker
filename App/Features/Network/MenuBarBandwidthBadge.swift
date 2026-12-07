@@ -31,6 +31,9 @@ enum MenuBarBandwidthBadge {
         /// it moves when the figures or the unit change.
         let numberColumn: CGFloat
         let unitColumn: CGFloat
+        /// Precomputed vertical midpoint of the digits' ink bounds so every
+        /// sample tick doesn't re-run CoreText path measurement.
+        let inkMidY: CGFloat
 
         var width: CGFloat { padding * 2 + numberColumn * 2 + unitColumn + columnGap * 2 }
 
@@ -49,7 +52,22 @@ enum MenuBarBandwidthBadge {
                                     attributed("↑888", numbers).size().width))
             unitColumn = ceil(["Kbps", "Mbps", "Gbps"]
                 .map { attributed($0, units).size().width }.max() ?? 0)
+            let ink = CTLineGetBoundsWithOptions(
+                CTLineCreateWithAttributedString(attributed("↓888", numbers)), .useGlyphPathBounds)
+            inkMidY = ink.midY
         }
+    }
+
+    private static let layoutLock = NSLock()
+    nonisolated(unsafe) private static var layoutCache: [CGFloat: Layout] = [:]
+
+    private static func layout(for box: CGFloat) -> Layout {
+        layoutLock.lock()
+        defer { layoutLock.unlock() }
+        if let cached = layoutCache[box] { return cached }
+        let built = Layout(box: box)
+        layoutCache[box] = built
+        return built
     }
 
     /// The badge followed by `trailing` (the date glyph or the app glyph), as
@@ -59,7 +77,7 @@ enum MenuBarBandwidthBadge {
                       height: CGFloat = CGFloat(MenuBarDateIcon.defaultHeight)) -> NSImage {
         let slot = MenuBarDateIcon.slotHeight
         let page = MenuBarDateIcon.page(height: height)
-        let layout = Layout(box: page.height)
+        let layout = Self.layout(for: page.height)
         let trailingWidth = trailing.map { $0.size.width + gap } ?? 0
         let size = NSSize(width: layout.width + trailingWidth, height: slot)
 
@@ -72,9 +90,7 @@ enum MenuBarBandwidthBadge {
 
             // Vertical placement from the digits' ink, as the date glyph does,
             // so the text doesn't sit high in the box.
-            let ink = CTLineGetBoundsWithOptions(
-                CTLineCreateWithAttributedString(attributed("↓888", layout.numberFont)), .useGlyphPathBounds)
-            let baseline = box.midY - ink.midY
+            let baseline = box.midY - layout.inkMidY
             context.saveGState()
             context.setBlendMode(.destinationOut)
             var column = box.minX + layout.padding

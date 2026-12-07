@@ -37,6 +37,8 @@ final class HotKeyManager {
     private var cancellables: Set<AnyCancellable> = []
     private var settings: ShortcutSettings?
     private var actions: [Action] = []
+    private var suspendCount = 0
+    private var reloadScheduled = false
 
     /// Wires the action handlers and registers the current combos, then keeps the
     /// registration in sync with `ShortcutSettings` changes. `reloadOn` is an
@@ -59,17 +61,49 @@ final class HotKeyManager {
         // combo and the tiling switch worked backwards.
         settings.comboChanges
             .receive(on: RunLoop.main)
-            .sink { [weak self] in self?.reload() }
+            .sink { [weak self] in self?.scheduleReload() }
             .store(in: &cancellables)
 
         reloadOn?
             .receive(on: RunLoop.main)
-            .sink { [weak self] in self?.reload() }
+            .sink { [weak self] in self?.scheduleReload() }
             .store(in: &cancellables)
     }
 
+    /// Temporarily unregisters all Carbon hotkeys (e.g. while a shortcut
+    /// recorder is listening, so pressing an already-bound combo records it
+    /// instead of firing the existing action). Balanced by `resume()`.
+    func suspend() {
+        suspendCount += 1
+        if suspendCount == 1 {
+            hotKeys.removeAll()
+        }
+    }
+
+    func resume() {
+        guard suspendCount > 0 else { return }
+        suspendCount -= 1
+        if suspendCount == 0 {
+            reload()
+        }
+    }
+
+    /// Coalesces rapid bursts (e.g. `ShortcutSettings.resetToDefaults()`) into
+    /// a single Carbon tear-down/re-registration pass on the next run-loop turn.
+    private func scheduleReload() {
+        guard !reloadScheduled else { return }
+        reloadScheduled = true
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.reloadScheduled = false
+                self.reload()
+            }
+        }
+    }
+
     func reload() {
-        guard let settings else { return }
+        guard let settings, suspendCount == 0 else { return }
         // Dropping a `HotKey` is what deregisters it — the object *is* the
         // registration.
         hotKeys.removeAll()

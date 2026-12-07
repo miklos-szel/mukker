@@ -685,15 +685,16 @@ final class TranslationJob: @unchecked Sendable {
         let group = DispatchGroup()
         let pipeLock = NSLock()
         var outData = Data(), errData = Data()
+        var isFinished = false
         group.enter()
         DispatchQueue.global().async {
-            let data = stdout.fileHandleForReading.readDataToEndOfFile()
+            let data = (try? stdout.fileHandleForReading.readToEnd()) ?? Data()
             pipeLock.lock(); outData = data; pipeLock.unlock()
             group.leave()
         }
         group.enter()
         DispatchQueue.global().async {
-            let data = stderr.fileHandleForReading.readDataToEndOfFile()
+            let data = (try? stderr.fileHandleForReading.readToEnd()) ?? Data()
             pipeLock.lock(); errData = data; pipeLock.unlock()
             group.leave()
         }
@@ -701,6 +702,10 @@ final class TranslationJob: @unchecked Sendable {
         let timer = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.lock.lock()
+            guard !isFinished else {
+                self.lock.unlock()
+                return
+            }
             self.didTimeOut = true
             self.lock.unlock()
             Self.stop(process)
@@ -717,10 +722,17 @@ final class TranslationJob: @unchecked Sendable {
         try? writer.close()
 
         process.waitUntilExit()
+        lock.lock()
+        isFinished = true
+        lock.unlock()
         timer.cancel()
         // A grandchild that inherited the pipes could keep them open past the
-        // exit; don't wait on it forever.
-        _ = group.wait(timeout: .now() + 5)
+        // exit; don't wait on it forever, and close the read handles so the
+        // drain threads don't leak FDs/threads.
+        if group.wait(timeout: .now() + 5) == .timedOut {
+            try? stdout.fileHandleForReading.close()
+            try? stderr.fileHandleForReading.close()
+        }
 
         lock.lock()
         result.cancelled = isCancelled

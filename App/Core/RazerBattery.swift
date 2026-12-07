@@ -50,6 +50,7 @@ enum RazerBattery {
     enum ReportError: Error, Equatable {
         case badLength
         case mismatch
+        case badCRC
         /// The device's status byte: 1 busy, 3 failure, 4 timeout (the mouse is
         /// asleep or out of range), 5 not supported.
         case status(UInt8)
@@ -77,6 +78,7 @@ enum RazerBattery {
         guard response.count == reportLength, request.count == reportLength else { return .failure(.badLength) }
         guard response[6] == request[6], response[7] == request[7] else { return .failure(.mismatch) }
         guard response[0] == 0x02 else { return .failure(.status(response[0])) }
+        guard response[88] == crc(response) else { return .failure(.badCRC) }
         return .success(response[9])
     }
 
@@ -101,9 +103,10 @@ enum RazerBattery {
     /// The first supported Razer device that answers, or — if one is attached but
     /// none answers — that device with a nil percent. nil when none is attached.
     nonisolated static func readStatus() -> Status? {
+        let devices = attachedDevices()
+        defer { for (service, _) in devices { IOObjectRelease(service) } }
         var fallback: Status?
-        for (service, model) in attachedDevices() {
-            defer { IOObjectRelease(service) }
+        for (service, model) in devices {
             guard let device = DeviceInterface(service: service) else {
                 Log.mouse.error("No USB interface for \(String(format: "0x%04X", model.productID), privacy: .public)")
                 fallback = fallback ?? Status(model: model, percent: nil, isCharging: false)

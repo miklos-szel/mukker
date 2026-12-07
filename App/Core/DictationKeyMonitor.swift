@@ -153,13 +153,37 @@ final class DictationKeyMonitor {
         case .keyDown:
             if isDown { onEvent?(.interrupt) }
         case .flagsChanged:
+            let relevant: NSEvent.ModifierFlags = [.command, .control, .shift, .option, .function]
+            let active = event.modifierFlags.intersection(relevant)
             if event.keyCode == watchedKey {
                 let flag: NSEvent.ModifierFlags = watchedKey == 63 ? .function : .option
-                let down = event.modifierFlags.contains(flag)
+                let down: Bool
+                if watchedKey == 61 {
+                    // Distinguish Right ⌥ (NX_DEVICERALTKEYMASK = 0x40) from Left ⌥ (0x20)
+                    // so holding Left ⌥ while tapping Right ⌥ doesn't swallow the release.
+                    let raw = event.cgEvent?.flags.rawValue ?? 0
+                    down = (raw & 0x00000040) != 0
+                } else {
+                    down = active.contains(flag)
+                }
                 guard down != isDown else { return }
+                if down {
+                    // Reject press if any other modifier (⌘, ⌃, ⇧, or Left ⌥) is already
+                    // held — e.g. pressing ⌘ then Right ⌥ for Translate's ⌘⌥E.
+                    let otherMods = active.subtracting(flag)
+                    let leftOptionDown = watchedKey == 61 && ((event.cgEvent?.flags.rawValue ?? 0) & 0x00000020) != 0
+                    guard otherMods.isEmpty && !leftOptionDown else { return }
+                }
                 isDown = down
                 onEvent?(down ? .press : .release)
             } else if isDown {
+                // Another modifier joined (or released) while held; reset `isDown`
+                // if the watched key itself is no longer down.
+                let flag: NSEvent.ModifierFlags = watchedKey == 63 ? .function : .option
+                let stillDown = watchedKey == 61
+                    ? ((event.cgEvent?.flags.rawValue ?? 0) & 0x00000040) != 0
+                    : active.contains(flag)
+                if !stillDown { isDown = false }
                 onEvent?(.interrupt)   // another modifier joined in
             }
         default:

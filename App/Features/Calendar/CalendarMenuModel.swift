@@ -14,6 +14,9 @@ final class CalendarMenuModel: ObservableObject {
     /// Start of the selected day; the event list follows it.
     @Published private(set) var selectedDay: Date
     @Published private(set) var days: [CalendarDay] = []
+    /// Cached per `rebuild()` so rendering the 6 week rows doesn't recompute
+    /// all 6 week numbers on every row.
+    @Published private(set) var weekNumbers: [Int] = []
     /// Start-of-day dates in the visible grid that have at least one event.
     @Published private(set) var daysWithEvents: Set<Date> = []
     /// The selected day's events. The menu renders these as real menu items, so
@@ -56,11 +59,21 @@ final class CalendarMenuModel: ObservableObject {
     private let dayTitleFormatter = CachedDateFormatter { $0.setLocalizedDateFormatFromTemplate("EEEMMMd") }
 
     var weekdaySymbols: [String] { CalendarGrid.weekdaySymbols(calendar: calendar) }
-    var weekNumbers: [Int] { CalendarGrid.weekNumbers(for: days, calendar: calendar) }
 
     /// True when the grid is showing a month other than the one we are in.
     var isShowingOtherMonth: Bool {
         !calendar.isDate(visibleMonth, equalTo: Date(), toGranularity: .month)
+    }
+
+    var isTodaySelected: Bool {
+        calendar.isDateInToday(selectedDay)
+    }
+
+    func accessibilityLabel(for day: CalendarDay, hasEvents: Bool) -> String {
+        var parts = [dayTitleFormatter.formatter(calendar: calendar).string(from: day.date)]
+        if day.isToday { parts.append("Today") }
+        if hasEvents { parts.append("Has events") }
+        return parts.joined(separator: ", ")
     }
 
     // MARK: - Navigation
@@ -98,8 +111,12 @@ final class CalendarMenuModel: ObservableObject {
     /// calendar does.
     func selectAndFollow(_ day: CalendarDay) {
         if !day.isInMonth {
+            let start = calendar.startOfDay(for: day.date)
             visibleMonth = day.date
+            selectedDay = start
             rebuild()
+            onSelectionChanged?()
+            return
         }
         select(day.date)
     }
@@ -114,6 +131,7 @@ final class CalendarMenuModel: ObservableObject {
 
     private func rebuild() {
         days = CalendarGrid.days(inMonthOf: visibleMonth, calendar: calendar, today: Date())
+        weekNumbers = CalendarGrid.weekNumbers(for: days, calendar: calendar)
         reloadEventMarks()
         reloadEvents()
     }

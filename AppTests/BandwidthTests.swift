@@ -157,4 +157,21 @@ final class BandwidthTests: XCTestCase {
         XCTAssertEqual(reloaded.shownPeriods, [.thisMonth])
         XCTAssertEqual(reloaded.refreshInterval, 2)
     }
+
+    func testVolumePartsHasNoDeadZoneBetween995And999KB() {
+        XCTAssertEqual(BandwidthFormat.volumeParts(received: 995_000, sent: 0, locale: us).total, "995.00 KB")
+        XCTAssertEqual(BandwidthFormat.volumeParts(received: 999_990, sent: 0, locale: us).total, "999.99 KB")
+        XCTAssertEqual(BandwidthFormat.volumeParts(received: 1_000_000, sent: 0, locale: us).total, "1.00 MB")
+    }
+
+    @MainActor
+    func testZeroByteDeltaDoesNotPersistOnFlush() {
+        let defaults = makeDefaults()
+        let store = BandwidthUsageStore(defaults: defaults)
+        let now = date(2026, 10, 6)
+        store.add(["en0": .zero], at: now, calendar: utc)
+        store.flush(now: now, calendar: utc)
+        XCTAssertTrue(store.days.isEmpty)
+        XCTAssertNil(defaults.data(forKey: "bandwidth.dailyTotals"))
+    }
 }

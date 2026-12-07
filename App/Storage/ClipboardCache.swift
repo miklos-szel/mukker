@@ -57,31 +57,49 @@ final class ClipboardCache: ObservableObject {
 
     /// Insert a newly captured item at the front. Pinned items stay above unpinned by sort.
     func insertNew(_ item: ClipItem) {
-        items.insert(stripLargeText(item), at: 0)
-        resort()
-        trim()
+        var next = items
+        next.insert(stripLargeText(item), at: 0)
+        Self.resort(&next)
+        if next.count > maxResident {
+            next.removeLast(next.count - maxResident)
+        }
+        items = next
     }
 
     func remove(id: Int64) {
         items.removeAll { $0.id == id }
     }
 
+    func remove(ids: Set<Int64>) {
+        guard !ids.isEmpty else { return }
+        items.removeAll { item in
+            guard let id = item.id else { return false }
+            return ids.contains(id)
+        }
+    }
+
     func togglePinned(id: Int64) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[idx].pinned.toggle()
-        resort()
+        var next = items
+        next[idx].pinned.toggle()
+        Self.resort(&next)
+        items = next
     }
 
     func bumpLastUsed(id: Int64) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[idx].lastUsedAt = Date()
-        resort()
+        var next = items
+        next[idx].lastUsedAt = Date()
+        Self.resort(&next)
+        items = next
     }
 
     func update(_ item: ClipItem) {
         guard let id = item.id, let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[idx] = stripLargeText(item)
-        resort()
+        var next = items
+        next[idx] = stripLargeText(item)
+        Self.resort(&next)
+        items = next
     }
 
     /// Update the cached copy if resident, else insert it (e.g. a re-copied
@@ -111,7 +129,7 @@ final class ClipboardCache: ObservableObject {
 
     /// Returns the full text content for an item, fetching from DB if not cached inline.
     func fullText(for item: ClipItem) -> String? {
-        if item.kind == .text {
+        if item.kind == .text || item.kind == .file {
             if let t = item.textContent { return t }
             guard let id = item.id else { return nil }
             do {
@@ -128,7 +146,7 @@ final class ClipboardCache: ObservableObject {
     // MARK: Private
 
     private func stripLargeText(_ item: ClipItem) -> ClipItem {
-        guard item.kind == .text else { return item }
+        guard item.kind == .text || item.kind == .file else { return item }
         guard let txt = item.textContent else { return item }
         if txt.utf8.count >= textInlineThreshold {
             var copy = item
@@ -138,17 +156,11 @@ final class ClipboardCache: ObservableObject {
         return item
     }
 
-    private func resort() {
-        items.sort { a, b in
+    private static func resort(_ list: inout [ClipItem]) {
+        list.sort { a, b in
             if a.pinned != b.pinned { return a.pinned && !b.pinned }
             // Use the effective timestamp so a used (bumped) item rises to the top.
             return a.effectiveTimestamp > b.effectiveTimestamp
-        }
-    }
-
-    private func trim() {
-        if items.count > maxResident {
-            items.removeLast(items.count - maxResident)
         }
     }
 }

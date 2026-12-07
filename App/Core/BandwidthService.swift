@@ -78,9 +78,12 @@ final class BandwidthService: ObservableObject {
             }
             .store(in: &cancellables)
 
-        NSWorkspace.shared.notificationCenter
-            .publisher(for: NSWorkspace.didWakeNotification)
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.publisher(for: NSWorkspace.didWakeNotification)
             .sink { [weak self] _ in self?.lastSampleUptime = nil }
+            .store(in: &cancellables)
+        workspace.publisher(for: NSWorkspace.willSleepNotification)
+            .sink { [weak self] _ in self?.store.flush() }
             .store(in: &cancellables)
     }
 
@@ -103,7 +106,7 @@ final class BandwidthService: ObservableObject {
         refreshInterfaces()
         // First reading is a baseline only: the counters hold everything since
         // boot, none of which belongs to today's totals.
-        previous = NetworkCounters.sample(including: Set(interfaceNames.keys))
+        previous = NetworkCounters.sample(including: Set(interfaceNames.keys)) ?? [:]
         lastSampleUptime = ProcessInfo.processInfo.systemUptime
         lastFlush = lastSampleUptime ?? 0
         scheduleTimer(every: settings.refreshInterval)
@@ -136,7 +139,9 @@ final class BandwidthService: ObservableObject {
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastInterfaceRefresh >= Self.interfaceRefreshSeconds { refreshInterfaces() }
-        let current = NetworkCounters.sample(including: Set(interfaceNames.keys))
+        guard let current = NetworkCounters.sample(including: Set(interfaceNames.keys)) else {
+            return
+        }
         var deltas: [String: InterfaceCounters] = [:]
         for (name, counters) in current {
             // An interface seen for the first time only sets its baseline.

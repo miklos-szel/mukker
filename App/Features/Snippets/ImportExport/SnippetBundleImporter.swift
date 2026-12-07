@@ -57,10 +57,21 @@ struct SnippetBundleImporter {
         var prefix = ""
         var suffix = ""
 
-        let contents = try fm.contentsOfDirectory(at: tempDir,
-                                                  includingPropertiesForKeys: nil)
+        var files: [URL] = []
+        if let enumerator = fm.enumerator(at: tempDir,
+                                          includingPropertiesForKeys: [.isRegularFileKey],
+                                          options: [.skipsHiddenFiles]) {
+            for case let file as URL in enumerator {
+                if file.pathComponents.contains("__MACOSX") || file.lastPathComponent.hasPrefix("._") {
+                    continue
+                }
+                if (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                    files.append(file)
+                }
+            }
+        }
 
-        for file in contents {
+        for file in files {
             let lower = file.lastPathComponent.lowercased()
             if lower == "info.plist" {
                 if let data = try? Data(contentsOf: file),
@@ -77,11 +88,15 @@ struct SnippetBundleImporter {
             if let data = try? Data(contentsOf: file),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let snip = json["alfredsnippet"] as? [String: Any] {
-                let name = (snip["name"] as? String) ?? file.deletingPathExtension().lastPathComponent
-                let kw = snip["keyword"] as? String
-                let keyword = (kw?.isEmpty == false) ? kw : nil
+                let rawName = (snip["name"] as? String) ?? ""
                 let content = (snip["snippet"] as? String) ?? ""
-                let uid = snip["uid"] as? String
+                let fallback = SnippetNaming.validated(file.deletingPathExtension().lastPathComponent)
+                    ?? SnippetNaming.defaultName(from: content)
+                let name = SnippetNaming.normalized(rawName, fallback: fallback)
+                let kw = (snip["keyword"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let keyword = (kw?.isEmpty == false) ? kw : nil
+                let rawUID = (snip["uid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let uid = (rawUID?.isEmpty == false) ? rawUID : nil
                 snippets.append(ParsedSnippet(name: name, keyword: keyword, content: content, uid: uid))
             }
         }
@@ -90,8 +105,12 @@ struct SnippetBundleImporter {
             throw ImportError.noSnippetsFound
         }
 
+        let collectionName = SnippetNaming.normalized(
+            url.deletingPathExtension().lastPathComponent,
+            fallback: "Imported"
+        )
         return ParsedCollection(
-            name: url.deletingPathExtension().lastPathComponent,
+            name: collectionName,
             keywordPrefix: prefix,
             keywordSuffix: suffix,
             snippets: snippets

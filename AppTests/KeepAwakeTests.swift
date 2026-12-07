@@ -119,4 +119,19 @@ final class KeepAwakeTests: XCTestCase {
         XCTAssertFalse(service.isActive)
         XCTAssertEqual(service.statusText, "Off")
     }
+
+    @MainActor
+    func testReconcileAfterWakeDeactivatesExpiredAndKeepsFutureActive() {
+        let service = KeepAwakeService(settings: KeepAwakeSettings(defaults: makeDefaults()))
+        service.activate(for: .fifteenMinutes)
+        XCTAssertTrue(service.isActive)
+
+        // Still before deadline → stays active and reschedules expiry timer.
+        service.reconcileAfterWake(now: Date().addingTimeInterval(60))
+        XCTAssertTrue(service.isActive)
+
+        // Past deadline → deactivates cleanly.
+        service.reconcileAfterWake(now: Date().addingTimeInterval(3600))
+        XCTAssertFalse(service.isActive)
+    }
 }

@@ -503,4 +503,51 @@ final class EditorModelTests: XCTestCase {
         XCTAssertFalse(before === vm.baseNSImage, "the cached NSImage must be rebuilt on crop")
         XCTAssertEqual(Int(vm.baseNSImage.size.width), vm.baseImage.width)
     }
+
+    @MainActor
+    func testNewTextUndoCollapsesIntoSingleStepAndDropsEmpty() {
+        let vm = EditorViewModel(image: solidImage(.white), sourceScale: 1.0)
+        vm.activeTool = .text
+
+        // Click to place text, then cancel/commit while empty → removed, no undo entry.
+        vm.dragChanged(start: CGPoint(x: 20, y: 20), current: CGPoint(x: 20, y: 20))
+        vm.dragEnded(start: CGPoint(x: 20, y: 20), current: CGPoint(x: 20, y: 20))
+        XCTAssertNotNil(vm.editingTextID)
+        vm.editingTextID = nil
+        XCTAssertTrue(vm.annotations.isEmpty)
+        XCTAssertFalse(vm.canUndo)
+
+        // Click to place text, type, commit → single undo removes the annotation.
+        vm.dragChanged(start: CGPoint(x: 20, y: 20), current: CGPoint(x: 20, y: 20))
+        vm.dragEnded(start: CGPoint(x: 20, y: 20), current: CGPoint(x: 20, y: 20))
+        let id = try! XCTUnwrap(vm.editingTextID)
+        vm.textBinding(for: id).wrappedValue = "Hello"
+        vm.editingTextID = nil
+        XCTAssertEqual(vm.annotations.count, 1)
+        XCTAssertTrue(vm.canUndo)
+        vm.undo()
+        XCTAssertTrue(vm.annotations.isEmpty)
+        XCTAssertFalse(vm.canUndo)
+    }
+
+    @MainActor
+    func testFitAndCenterAndCropResetViewPan() {
+        let vm = EditorViewModel(image: solidImage(.white, size: 100), sourceScale: 1.0)
+        vm.viewPan = CGSize(width: 45, height: -30)
+        vm.fitAndCenter()
+        XCTAssertEqual(vm.viewPan, .zero)
+
+        vm.viewPan = CGSize(width: 20, height: 15)
+        vm.cropRect = CGRect(x: 10, y: 10, width: 50, height: 50)
+        vm.applyCrop()
+        XCTAssertEqual(vm.viewPan, .zero)
+    }
+
+    func testContrastingTextColorAvoidsWhiteOnWhite() {
+        var style = AnnotationStyle()
+        style.textBackground = true
+        style.color = .white
+        style.textColor = .white
+        XCTAssertFalse(AnnotationLayer.contrastingTextColor(for: style).isLight)
+    }
 }

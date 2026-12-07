@@ -258,6 +258,20 @@ final class TranslationSettings: ObservableObject {
         didSet { defaults.set(panelHeight, forKey: K.panelHeight) }
     }
 
+    /// Font size (in points) for the translation output (and, 1 pt smaller,
+    /// the editable source field). Adjustable in Settings or with ⌘+/⌘-/⌘0 in
+    /// the panel.
+    @Published var fontSize: Double {
+        didSet {
+            let clamped = Self.clamp(fontSize, to: Self.fontSizeRange)
+            if clamped != fontSize {
+                fontSize = clamped
+                return
+            }
+            defaults.set(fontSize, forKey: K.fontSize)
+        }
+    }
+
     /// A colored border around the panel — the same option, defaults and
     /// 0…12 pt range as the clipboard popup's bezel, stored separately so the
     /// two can differ.
@@ -275,9 +289,19 @@ final class TranslationSettings: ObservableObject {
 
     nonisolated static let borderWidthRange: ClosedRange<Double> = 0...12
 
-    nonisolated static let panelWidthRange: ClosedRange<Double> = 380...1200
+    nonisolated static let panelWidthRange: ClosedRange<Double> = 480...1200
     nonisolated static let panelHeightRange: ClosedRange<Double> = 260...1000
     nonisolated static let defaultPanelSize = (width: 560.0, height: 380.0)
+    nonisolated static let fontSizeRange: ClosedRange<Double> = 11...28
+    nonisolated static let defaultFontSize: Double = 14
+
+    func stepFontSize(by delta: Double) {
+        fontSize = Self.clamp((fontSize + delta).rounded(), to: Self.fontSizeRange)
+    }
+
+    func resetFontSize() {
+        fontSize = Self.defaultFontSize
+    }
 
     /// Where the user last dragged the panel (its top-left corner, in screen
     /// coordinates), so it reopens there; nil until it has been moved, which
@@ -313,6 +337,7 @@ final class TranslationSettings: ObservableObject {
         defaultTargets = targets
         let width = defaults.object(forKey: K.panelWidth) as? Double ?? Self.defaultPanelSize.width
         let height = defaults.object(forKey: K.panelHeight) as? Double ?? Self.defaultPanelSize.height
+        let storedFontSize = defaults.object(forKey: K.fontSize) as? Double ?? Self.defaultFontSize
         borderEnabled = defaults.object(forKey: K.borderEnabled) as? Bool ?? true
         borderColor = defaults.string(forKey: K.borderColor).flatMap(Color.init(hex:))
             ?? ClipboardSettings.defaultPopupBezelColor
@@ -320,6 +345,7 @@ final class TranslationSettings: ObservableObject {
                                  to: Self.borderWidthRange)
         panelWidth = Self.clamp(width, to: Self.panelWidthRange)
         panelHeight = Self.clamp(height, to: Self.panelHeightRange)
+        fontSize = Self.clamp(storedFontSize, to: Self.fontSizeRange)
     }
 
     nonisolated static func clamp(_ value: Double, to range: ClosedRange<Double>) -> Double {
@@ -365,6 +391,7 @@ final class TranslationSettings: ObservableObject {
         static let claudeModel = "translationClaudeModel"
         static let panelWidth = "translationPanelWidth"
         static let panelHeight = "translationPanelHeight"
+        static let fontSize = "translationFontSize"
         static let panelTopLeft = "translationPanelTopLeft"
         static let borderEnabled = "translationBorderEnabled"
         static let borderColor = "translationBorderColor"

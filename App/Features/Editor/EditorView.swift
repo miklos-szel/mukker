@@ -1,26 +1,26 @@
 import AppKit
 import SwiftUI
 
-/// A light/grey transparency checkerboard, like image editors show behind
-/// transparent pixels. Drawn once into a tiled-friendly Canvas.
+/// A light/grey transparency checkerboard rendered once into a tiny tile and
+/// repeated via `ImagePaint`, avoiding thousands of `Path` rects on resize.
 private struct Checkerboard: View {
-    var square: CGFloat = 8
+    private static let tile: Image = {
+        let s: CGFloat = 8
+        let size = NSSize(width: s * 2, height: s * 2)
+        let ns = NSImage(size: size, flipped: false) { _ in
+            NSColor.white.setFill()
+            NSRect(origin: .zero, size: size).fill()
+            NSColor(white: 0.85, alpha: 1).setFill()
+            NSRect(x: s, y: 0, width: s, height: s).fill()
+            NSRect(x: 0, y: s, width: s, height: s).fill()
+            return true
+        }
+        return Image(nsImage: ns)
+    }()
 
     var body: some View {
-        Canvas { ctx, size in
-            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
-            let cols = Int(ceil(size.width / square))
-            let rows = Int(ceil(size.height / square))
-            var dark = Path()
-            for r in 0..<max(rows, 0) {
-                for c in 0..<max(cols, 0) where (r + c) % 2 == 1 {
-                    dark.addRect(CGRect(x: CGFloat(c) * square, y: CGFloat(r) * square,
-                                        width: square, height: square))
-                }
-            }
-            ctx.fill(dark, with: .color(Color(white: 0.85)))
-        }
-        .drawingGroup()
+        Rectangle()
+            .fill(ImagePaint(image: Self.tile, scale: 1))
     }
 }
 
@@ -28,8 +28,6 @@ private struct Checkerboard: View {
 struct EditorView: View {
     @ObservedObject var viewModel: EditorViewModel
     @FocusState private var canvasFocused: Bool
-    /// Visual-only pan offset for the hand tool (never affects the exported image).
-    @State private var viewPan: CGSize = .zero
     @State private var panStart: CGSize?
     /// True while a hand-tool drag is in flight, so the cursor can close its hand.
     @State private var isPanning = false
@@ -93,11 +91,12 @@ struct EditorView: View {
                     // reliably receives canvas drags); it reports translation here and
                     // we apply it as a visual-only offset.
                     ToolGestureHandler(viewModel: viewModel, bounds: work,
+                                       isPanning: isPanning,
                                        onPan: { translation in
-                                           let base = panStart ?? viewPan
+                                           let base = panStart ?? viewModel.viewPan
                                            if panStart == nil { panStart = base; isPanning = true }
-                                           viewPan = CGSize(width: base.width + translation.width,
-                                                            height: base.height + translation.height)
+                                           viewModel.viewPan = CGSize(width: base.width + translation.width,
+                                                                      height: base.height + translation.height)
                                        },
                                        onPanEnded: { panStart = nil; isPanning = false })
                 }
@@ -110,7 +109,7 @@ struct EditorView: View {
                 .frame(width: work.width * zoom, height: work.height * zoom)
                 .frame(minWidth: proxy.size.width, minHeight: proxy.size.height,
                        alignment: .center)
-                .offset(viewPan)
+                .offset(viewModel.viewPan)
             }
             .scrollIndicators(.visible)
             // The pointer tells you what the next drag will do: crosshair to draw
@@ -151,18 +150,19 @@ struct EditorView: View {
     /// typing a tool letter inserts the character instead of switching tools.
     private func handleKey(_ press: KeyPress) -> KeyPress.Result {
         guard viewModel.editingTextID == nil else { return .ignored }
+        let key = press.characters.lowercased()
         // ⌘, opens Settings even while an editor window is key.
-        if press.modifiers == .command, press.characters == "," {
+        if press.modifiers == .command, key == "," {
             (NSApp.delegate as? AppDelegate)?.openSettings()
             return .handled
         }
         // Standard window shortcuts — as an LSUIElement app there may be no main
         // menu supplying these key equivalents, so handle them here.
-        if press.modifiers == .command, press.characters == "c" {
+        if press.modifiers == .command, key == "c" {
             viewModel.copyToClipboard()
             return .handled
         }
-        if press.modifiers == .command, press.characters == "w" {
+        if press.modifiers == .command, key == "w" {
             viewModel.requestClose?()
             return .handled
         }
@@ -170,11 +170,11 @@ struct EditorView: View {
         // key equivalent fires even while an inline text field has focus, so ⌘Z
         // mid-typing used to undo the whole editor state instead of the edit.
         // The `editingTextID` guard at the top of this method now covers them.
-        if press.modifiers == .command, press.characters == "z" {
+        if press.modifiers == .command, key == "z" {
             viewModel.undo()
             return .handled
         }
-        if press.modifiers == [.command, .shift], press.characters.lowercased() == "z" {
+        if press.modifiers == [.command, .shift], key == "z" {
             viewModel.redo()
             return .handled
         }
@@ -205,7 +205,7 @@ struct EditorView: View {
                 }
                 return .handled
             }
-            if let char = press.characters.first,
+            if let char = key.first,
                let tool = EditorShortcuts.tool(forKey: char, CaptureSettings.shared) {
                 viewModel.activeTool = tool
                 // A keyboard tool switch had no feedback at all beyond the
@@ -224,14 +224,29 @@ struct EditorView: View {
     private struct WheelZoomCatcher: NSViewRepresentable {
         let onZoom: (CGFloat) -> Void
 
-        func makeNSView(context: Context) -> NSView { NSView() }
-        func updateNSView(_ nsView: NSView, context: Context) {
+        func makeNSView(context: Context) -> WindowTrackingView {
+            let view = WindowTrackingView()
+            view.onWindowChange = { [weak coordinator = context.coordinator] window in
+                coordinator?.window = window
+                coordinator?.installIfNeeded()
+            }
+            return view
+        }
+        func updateNSView(_ nsView: WindowTrackingView, context: Context) {
             context.coordinator.window = nsView.window
             context.coordinator.onZoom = onZoom
             context.coordinator.installIfNeeded()
         }
         func makeCoordinator() -> Coordinator { Coordinator() }
-        static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) { coordinator.remove() }
+        static func dismantleNSView(_ nsView: WindowTrackingView, coordinator: Coordinator) { coordinator.remove() }
+
+        final class WindowTrackingView: NSView {
+            var onWindowChange: ((NSWindow?) -> Void)?
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                onWindowChange?(window)
+            }
+        }
 
         final class Coordinator {
             weak var window: NSWindow?

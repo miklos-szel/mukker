@@ -42,13 +42,16 @@ struct PopupSearchField: NSViewRepresentable {
         if nsView.stringValue != text {
             nsView.stringValue = text
         }
-        nsView.placeholderAttributedString = NSAttributedString(
-            string: placeholder,
-            attributes: [
-                .foregroundColor: PopupTheme.searchPlaceholderColor,
-                .font: NSFont.systemFont(ofSize: 18, weight: .regular)
-            ]
-        )
+        if context.coordinator.lastPlaceholder != placeholder {
+            context.coordinator.lastPlaceholder = placeholder
+            nsView.placeholderAttributedString = NSAttributedString(
+                string: placeholder,
+                attributes: [
+                    .foregroundColor: PopupTheme.searchPlaceholderColor,
+                    .font: NSFont.systemFont(ofSize: 18, weight: .regular)
+                ]
+            )
+        }
         context.coordinator.parent = self
     }
 
@@ -58,7 +61,11 @@ struct PopupSearchField: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: PopupSearchField
-        init(parent: PopupSearchField) { self.parent = parent }
+        var lastPlaceholder: String
+        init(parent: PopupSearchField) {
+            self.parent = parent
+            self.lastPlaceholder = parent.placeholder
+        }
 
         @objc func fieldChanged(_ sender: NSTextField) {
             parent.text = sender.stringValue
@@ -91,7 +98,10 @@ struct PopupSearchField: NSViewRepresentable {
                 }
                 return false
             case #selector(NSResponder.moveLeft(_:)):
-                if textView.selectedRange().location == 0,
+                // Only drill out when the field is empty and the caret is at 0,
+                // so selecting all text (⌘A) and pressing ← still moves the caret.
+                if textView.selectedRange() == NSRange(location: 0, length: 0),
+                   textView.string.isEmpty,
                    let onLeft = parent.onMoveLeft {
                     onLeft(); return true
                 }

@@ -15,7 +15,9 @@ final class SelectionOverlayView: NSView {
 
     private var dragStart: CGPoint?
     private var currentRect: CGRect = .zero
-    private var mouseLocation: CGPoint = .zero
+    /// Nil while the pointer is on another display so inactive screens don't
+    /// draw a stuck crosshair or magnifier loupe at `(0, 0)`.
+    private var mouseLocation: CGPoint?
     private var isDragging = false
 
     private let dimColor = NSColor.black.withAlphaComponent(0.45)
@@ -29,8 +31,15 @@ final class SelectionOverlayView: NSView {
         self.nsImage = NSImage(cgImage: capture.image,
                                size: NSSize(width: capture.screen.frame.width,
                                             height: capture.screen.frame.height))
-        self.bitmap = NSBitmapImageRep(cgImage: capture.image)
+        self.bitmap = showMagnifier ? NSBitmapImageRep(cgImage: capture.image) : nil
         super.init(frame: capture.screen.frame)
+        let globalMouse = NSEvent.mouseLocation
+        if NSMouseInRect(globalMouse, capture.screen.frame, false) {
+            self.mouseLocation = CGPoint(
+                x: globalMouse.x - capture.screen.frame.minX,
+                y: capture.screen.frame.maxY - globalMouse.y
+            )
+        }
     }
 
     @available(*, unavailable)
@@ -61,16 +70,26 @@ final class SelectionOverlayView: NSView {
         needsDisplay = true
     }
 
+    override func mouseExited(with event: NSEvent) {
+        if !isDragging {
+            mouseLocation = nil
+            needsDisplay = true
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
-        dragStart = convert(event.locationInWindow, from: nil)
+        let p = convert(event.locationInWindow, from: nil)
+        mouseLocation = p
+        dragStart = p
         isDragging = true
         currentRect = .zero
     }
 
     override func mouseDragged(with event: NSEvent) {
-        mouseLocation = convert(event.locationInWindow, from: nil)
+        let p = convert(event.locationInWindow, from: nil)
+        mouseLocation = p
         guard let start = dragStart else { return }
-        currentRect = rect(from: start, to: mouseLocation)
+        currentRect = rect(from: start, to: p)
         needsDisplay = true
     }
 
@@ -112,18 +131,21 @@ final class SelectionOverlayView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        // Frozen screenshot at full brightness.
+        // Frozen screenshot drawn once at full brightness.
         nsImage.draw(in: bounds)
 
-        // Dim everything, then punch the selection back to full brightness.
-        dimColor.setFill()
-        bounds.fill()
+        // Dim everything *outside* `currentRect` in a single pass via even-odd
+        // fill, avoiding a second full-screen image draw on every drag event.
+        ctx.saveGState()
+        ctx.setFillColor(dimColor.cgColor)
+        ctx.addRect(bounds)
         if !currentRect.isEmpty {
-            ctx.saveGState()
-            ctx.clip(to: currentRect)
-            nsImage.draw(in: bounds)
-            ctx.restoreGState()
+            ctx.addRect(currentRect)
+        }
+        ctx.fillPath(using: .evenOdd)
+        ctx.restoreGState()
 
+        if !currentRect.isEmpty {
             accent.setStroke()
             let border = NSBezierPath(rect: currentRect)
             border.lineWidth = 1.5
@@ -131,10 +153,12 @@ final class SelectionOverlayView: NSView {
             drawSizeBadge(for: currentRect)
         }
 
-        if !isDragging || currentRect.isEmpty {
-            drawCrosshair(at: mouseLocation)
+        if let mouseLocation {
+            if !isDragging || currentRect.isEmpty {
+                drawCrosshair(at: mouseLocation)
+            }
+            if showMagnifier { drawLoupe(at: mouseLocation) }
         }
-        if showMagnifier { drawLoupe(at: mouseLocation) }
     }
 
     private func drawCrosshair(at p: CGPoint) {
@@ -158,17 +182,27 @@ final class SelectionOverlayView: NSView {
         ]
         let size = (text as NSString).size(withAttributes: attrs)
         let pad: CGFloat = 6
-        var origin = CGPoint(x: r.minX, y: r.minY - size.height - pad * 2 - 4)
+        let boxWidth = size.width + pad * 2
+        let boxHeight = size.height + pad * 2
+        var origin = CGPoint(x: min(r.minX, bounds.maxX - boxWidth - 4),
+                             y: r.minY - boxHeight - 4)
         if origin.y < bounds.minY + 4 { origin.y = r.maxY + 4 }
-        let box = CGRect(x: origin.x, y: origin.y,
-                         width: size.width + pad * 2, height: size.height + pad * 2)
+        if origin.y + boxHeight > bounds.maxY - 4 { origin.y = r.minY + 4 }
+        origin.x = max(bounds.minX + 4, origin.x)
+        let box = CGRect(x: origin.x, y: origin.y, width: boxWidth, height: boxHeight)
         NSColor.black.withAlphaComponent(0.75).setFill()
         NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
         (text as NSString).draw(at: CGPoint(x: box.minX + pad, y: box.minY + pad), withAttributes: attrs)
     }
 
     private func drawLoupe(at p: CGPoint) {
-        guard let cg = capture.image.cropping(to: loupeSampleRect(at: p)) else { return }
+        let s = capture.scale
+        let sampleSpan = loupeSamplePts * s
+        let desired = CGRect(x: p.x * s - sampleSpan / 2, y: p.y * s - sampleSpan / 2,
+                             width: sampleSpan, height: sampleSpan)
+        let full = CGRect(x: 0, y: 0, width: CGFloat(capture.image.width), height: CGFloat(capture.image.height))
+        let clipped = desired.intersection(full)
+        guard !clipped.isEmpty, let cg = capture.image.cropping(to: clipped) else { return }
 
         // Position the loupe near the cursor, flipping to stay on-screen.
         var origin = CGPoint(x: p.x + 18, y: p.y + 18)
@@ -180,8 +214,19 @@ final class SelectionOverlayView: NSView {
         ctx.saveGState()
         let clip = NSBezierPath(roundedRect: loupe, xRadius: 8, yRadius: 8)
         clip.addClip()
+        // Fill out-of-bounds area near display edges dark and place the cropped
+        // image proportionally so the pixel under the cursor stays centered.
+        NSColor.black.setFill()
+        loupe.fill()
+        let scaleFactor = loupeSizePts / sampleSpan
+        let dest = CGRect(
+            x: loupe.minX + (clipped.minX - desired.minX) * scaleFactor,
+            y: loupe.minY + (clipped.minY - desired.minY) * scaleFactor,
+            width: clipped.width * scaleFactor,
+            height: clipped.height * scaleFactor
+        )
         ctx.interpolationQuality = .none
-        NSImage(cgImage: cg, size: loupe.size).draw(in: loupe)
+        NSImage(cgImage: cg, size: dest.size).draw(in: dest)
         ctx.restoreGState()
 
         // Center crosshair inside the loupe.
@@ -198,15 +243,6 @@ final class SelectionOverlayView: NSView {
         outline.stroke()
 
         drawColorReadout(below: loupe, at: p)
-    }
-
-    private func loupeSampleRect(at p: CGPoint) -> CGRect {
-        let s = capture.scale
-        let half = loupeSamplePts * s / 2
-        let cx = p.x * s, cy = p.y * s
-        let full = CGRect(x: 0, y: 0, width: CGFloat(capture.image.width), height: CGFloat(capture.image.height))
-        return CGRect(x: cx - half, y: cy - half, width: loupeSamplePts * s, height: loupeSamplePts * s)
-            .intersection(full)
     }
 
     private func drawColorReadout(below loupe: CGRect, at p: CGPoint) {

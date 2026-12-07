@@ -31,10 +31,13 @@ struct CapturePane: View {
 
                 LabeledContent("Canvas padding") {
                     HStack(spacing: 8) {
-                        Slider(value: $settings.canvasPadding, in: 0...200).frame(width: 150)
-                        Text("\(Int(settings.canvasPadding)) pt")
-                            .font(.system(size: 11).monospacedDigit())
+                        Slider(value: $settings.canvasPadding, in: 0...200)
+                            .frame(width: 150)
+                            .accessibilityLabel("Canvas padding")
+                        Text("\(Int(settings.canvasPadding.rounded())) pt")
+                            .font(.callout.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .frame(width: 48, alignment: .trailing)
                     }
                 }
             }
@@ -60,11 +63,17 @@ struct CapturePane: View {
 
             Section("Scrolling capture") {
                 LabeledContent("Max height") {
-                    HStack(spacing: 6) {
-                        TextField("", value: $settings.scrollMaxHeight, format: .number)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        TextField("Max height", value: clampedMaxHeight, format: .number)
+                            .labelsHidden()
                             .frame(width: 80)
                             .multilineTextAlignment(.trailing)
+                            .accessibilityLabel("Maximum scrolling capture height")
                         Text("px").foregroundStyle(.secondary)
+                        Stepper("", value: clampedMaxHeight,
+                                in: CaptureSettings.scrollMaxHeightRange, step: 1_000)
+                            .labelsHidden()
+                            .accessibilityLabel("Maximum scrolling capture height")
                     }
                 }
                 LabeledContent("Speed") {
@@ -89,18 +98,24 @@ struct CapturePane: View {
                 }
                 LabeledContent("Line width") {
                     HStack(spacing: 8) {
-                        Slider(value: $settings.defaultLineWidth, in: 1...20).frame(width: 150)
-                        Text("\(Int(settings.defaultLineWidth)) pt")
-                            .font(.system(size: 11).monospacedDigit())
+                        Slider(value: $settings.defaultLineWidth, in: 1...20)
+                            .frame(width: 150)
+                            .accessibilityLabel("Default line width")
+                        Text("\(Int(settings.defaultLineWidth.rounded())) pt")
+                            .font(.callout.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .frame(width: 48, alignment: .trailing)
                     }
                 }
                 LabeledContent("Text size") {
                     HStack(spacing: 8) {
-                        Slider(value: $settings.defaultTextSize, in: 10...96).frame(width: 150)
-                        Text("\(Int(settings.defaultTextSize)) pt")
-                            .font(.system(size: 11).monospacedDigit())
+                        Slider(value: $settings.defaultTextSize, in: 10...96)
+                            .frame(width: 150)
+                            .accessibilityLabel("Default text size")
+                        Text("\(Int(settings.defaultTextSize.rounded())) pt")
+                            .font(.callout.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .frame(width: 48, alignment: .trailing)
                     }
                 }
             }
@@ -121,6 +136,16 @@ struct CapturePane: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var clampedMaxHeight: Binding<Int> {
+        Binding(
+            get: { settings.scrollMaxHeight },
+            set: { newValue in
+                let clamped = CaptureSettings.clampScrollMaxHeight(newValue)
+                if clamped != settings.scrollMaxHeight { settings.scrollMaxHeight = clamped }
+            }
+        )
     }
 
     private func chooseFolder() {
@@ -147,19 +172,47 @@ private struct PaletteSwatches: View {
 }
 
 /// A one-letter field bound (via `EditorShortcuts`) to a tool's key. Reads/writes
-/// live through `CaptureSettings`, so swaps reflect across rows immediately.
+/// live through `CaptureSettings`, so swaps reflect across rows immediately, and
+/// reverts invalid or cleared input visually.
 private struct ToolKeyField: View {
     let tool: Tool
     @ObservedObject var settings: CaptureSettings
+    @State private var text: String = ""
+
+    private var effectiveDisplay: String {
+        String(EditorShortcuts.effective(tool, settings)).uppercased()
+    }
 
     var body: some View {
-        TextField("", text: Binding(
-            get: { String(EditorShortcuts.effective(tool, settings)).uppercased() },
-            set: { newValue in
-                if let char = newValue.last { EditorShortcuts.assign(char, to: tool, settings) }
-            }))
+        TextField("Key", text: $text)
+            .labelsHidden()
             .frame(width: 44)
             .multilineTextAlignment(.center)
             .textFieldStyle(.roundedBorder)
+            .accessibilityLabel("\(tool.help) shortcut key")
+            .onAppear { text = effectiveDisplay }
+            .onChange(of: effectiveDisplay) { _, updated in
+                if text != updated { text = updated }
+            }
+            .onChange(of: text) { oldValue, newValue in
+                let current = effectiveDisplay
+                guard newValue != current else { return }
+                // Pick the newly typed character whether inserted before or after
+                // the existing letter.
+                let inserted: Character? = {
+                    if newValue.count == 1 { return newValue.first }
+                    if newValue.count == 2, let existing = oldValue.first {
+                        if newValue.first == existing { return newValue.last }
+                        if newValue.last == existing { return newValue.first }
+                    }
+                    return newValue.last
+                }()
+                if let char = inserted, EditorShortcuts.normalize(char) != nil {
+                    EditorShortcuts.assign(char, to: tool, settings)
+                } else if !newValue.isEmpty {
+                    NSSound.beep()
+                }
+                text = effectiveDisplay
+            }
     }
 }

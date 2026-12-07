@@ -50,8 +50,8 @@ final class EditorWindowController: NSObject {
         // Enforce the floor on the *window*, not just in SwiftUI: a `.frame(minWidth:)`
         // inside the hosting view doesn't stop a resize, so the toolbar could be
         // dragged narrow enough to clip its leading and trailing controls.
-        window.contentMinSize = CGSize(width: EditorMetrics.minWindowWidth,
-                                       height: EditorMetrics.minWindowHeight)
+        window.contentMinSize = CGSize(width: min(EditorMetrics.minWindowWidth, maxSize.width),
+                                       height: min(EditorMetrics.minWindowHeight, maxSize.height))
         Self.centerOnMainScreen(window)
 
         // Let the editor close its own window after copy/save (settings-driven).

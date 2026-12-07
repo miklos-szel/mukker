@@ -153,7 +153,12 @@ struct AnnotationLayer: View {
             layer.clip(to: Path(a.rect))
             layer.addFilter(.blur(radius: radius))
             let margin = radius * Self.blurSourceMargin
-            layer.clip(to: Path(a.rect.insetBy(dx: -margin, dy: -margin)))
+            let sourceRegion = a.rect.insetBy(dx: -margin, dy: -margin)
+            layer.clip(to: Path(sourceRegion))
+            // Paint the white export matte behind the image so blurs near the
+            // image edge or extending onto the draw-outside surround never sample
+            // dark transparent pixels.
+            layer.fill(Path(sourceRegion), with: .color(.white))
             if let baseImage {
                 layer.draw(Image(decorative: baseImage, scale: 1),
                            in: CGRect(origin: imageOrigin, size: imageSize))
@@ -171,13 +176,25 @@ struct AnnotationLayer: View {
     /// negligible.
     static let blurSourceMargin: CGFloat = 3
 
+    /// Resolves readable text foreground color for an annotation: when the text
+    /// pill background is enabled and both pill and text colors are light (or
+    /// both dark), automatically flips text to black/white so e.g. selecting the
+    /// white swatch never renders invisible white-on-white text.
+    static func contrastingTextColor(for style: AnnotationStyle) -> Color {
+        guard style.textBackground else { return style.color }
+        if style.color.isLight == style.textColor.isLight {
+            return style.color.isLight ? .black : .white
+        }
+        return style.textColor
+    }
+
     private func drawText(_ a: Annotation, in ctx: inout GraphicsContext) {
         let string = a.text.isEmpty ? " " : a.text
         if a.style.textBackground {
-            // Text (in textColor) on a filled rounded pill in the style color.
+            // Text on a filled rounded pill in the style color.
             let text = Text(string)
                 .font(.system(size: a.style.fontSize, weight: .semibold))
-                .foregroundStyle(a.style.textColor)
+                .foregroundStyle(Self.contrastingTextColor(for: a.style))
             let padX: CGFloat = 8, padY: CGFloat = 4
             let size = ctx.resolve(text).measure(in: CGSize(width: CGFloat.infinity, height: CGFloat.infinity))
             let pill = CGRect(x: a.rect.minX, y: a.rect.minY,

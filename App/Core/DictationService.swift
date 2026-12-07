@@ -49,6 +49,13 @@ final class DictationService: ObservableObject {
             self.machine.recordingEnded()
             self.finishRecording()
         }
+        recorder.onInterrupted = { [weak self] in
+            guard let self, self.isRecording else { return }
+            Log.dictation.info("audio configuration changed mid-recording")
+            self.machine.recordingEnded()
+            self.cancelRecording(reason: "audio device changed")
+            self.showNotice("Audio device changed — recording stopped.")
+        }
     }
 
     func start() {
@@ -132,6 +139,7 @@ final class DictationService: ObservableObject {
         do {
             try recorder.start(deviceUID: settings.microphoneUID)
         } catch {
+            TranscriptionEngine.shared.scheduleUnload()
             Log.dictation.error("recording failed to start: \(error.localizedDescription, privacy: .public)")
             showNotice(error.localizedDescription)
             return false
@@ -156,6 +164,7 @@ final class DictationService: ObservableObject {
         let duration = Double(samples.count) / DictationRecorder.sampleRate
         guard duration >= Self.minimumDuration else {
             Log.dictation.info("recording too short (\(Int(duration * 1000)) ms); dropped")
+            TranscriptionEngine.shared.scheduleUnload()
             state = .idle
             return
         }
@@ -183,6 +192,7 @@ final class DictationService: ObservableObject {
         removeEscapeMonitors()
         recorder.cancel()
         forcedLanguage = nil
+        TranscriptionEngine.shared.scheduleUnload()
         state = .idle
         Log.dictation.info("recording cancelled: \(reason, privacy: .public)")
     }
@@ -194,7 +204,13 @@ final class DictationService: ObservableObject {
             return
         }
         state = .idle
-        Paster.shared.pasteText(text)
+        // Dictation's overlay is non-activating, so the user is already focused
+        // in their target app (including Mukker's own text fields or an app they
+        // switched to mid-recording). Only reactivate an older external app if
+        // Mukker is active without a text view focused.
+        let editingInMukker = NSApp.isActive && (NSApp.keyWindow?.firstResponder is NSText)
+        let shouldReactivate = NSApp.isActive && !editingInMukker
+        Paster.shared.pasteText(text, reactivate: shouldReactivate)
         playSound(.paste)
     }
 

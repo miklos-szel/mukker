@@ -27,9 +27,9 @@ final class CalendarEventsService: ObservableObject {
     private var store: EKEventStore?
     private var cancellables: Set<AnyCancellable> = []
     /// One grid's worth of marks, thrown away whenever the calendars change.
-    /// Keyed by the hidden calendars too, so hiding one in Settings takes its
-    /// dots off the grid at once instead of at the next month change.
-    private var markCache: (interval: DateInterval, hidden: Set<String>, days: Set<Date>)?
+    /// Keyed by the hidden calendars and timezone too, so hiding one in Settings
+    /// or changing timezone updates the dots immediately.
+    private var markCache: (interval: DateInterval, hidden: Set<String>, timeZone: String, days: Set<Date>)?
 
     private init() {
         NotificationCenter.default.publisher(for: .EKEventStoreChanged)
@@ -86,25 +86,59 @@ final class CalendarEventsService: ObservableObject {
     /// whole month, so paging costs a single fetch rather than 42.
     func daysWithEvents(in interval: DateInterval, calendar: Calendar) -> Set<Date> {
         let hidden = Set(CalendarSettings.shared.hiddenCalendarIDs)
-        if let markCache, markCache.interval == interval, markCache.hidden == hidden {
+        let tz = calendar.timeZone.identifier
+        if let markCache, markCache.interval == interval,
+           markCache.hidden == hidden, markCache.timeZone == tz {
             return markCache.days
         }
+        let days = Self.markedDays(from: events(in: interval), in: interval, calendar: calendar)
+        markCache = (interval, hidden, tz, days)
+        return days
+    }
+
+    /// Pure helper for computing the set of day-start dates touched by `events`
+    /// inside `interval`. Re-normalizes through `startOfDay` on each step so
+    /// midnight-DST transitions still match `CalendarGrid.days`.
+    nonisolated static func markedDays(from events: [CalendarEvent],
+                                       in interval: DateInterval,
+                                       calendar: Calendar) -> Set<Date> {
         var days: Set<Date> = []
-        for event in events(in: interval) {
+        for event in events where intersects(event, interval: interval) {
             var day = calendar.startOfDay(for: max(event.start, interval.start))
             let last = min(event.end, interval.end)
             // An event can span days; mark every one it touches.
             while day < last {
                 days.insert(day)
                 guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
-                day = next
+                let normalized = calendar.startOfDay(for: next)
+                guard normalized > day else { break }
+                day = normalized
             }
             // A zero-length event ends exactly where it starts, so the loop above
             // never runs for it.
-            if event.start == event.end { days.insert(calendar.startOfDay(for: event.start)) }
+            if event.start == event.end, event.start >= interval.start, event.start < interval.end {
+                days.insert(calendar.startOfDay(for: event.start))
+            }
         }
-        markCache = (interval, hidden, days)
         return days
+    }
+
+    /// Strict half-open intersection `[interval.start, interval.end)`: excludes
+    /// boundary-touching events (ending at `00:00` today or starting at `00:00`
+    /// tomorrow) that EventKit's inclusive predicate can return.
+    nonisolated static func intersects(_ event: CalendarEvent, interval: DateInterval) -> Bool {
+        if event.start == event.end {
+            return event.start >= interval.start && event.start < interval.end
+        }
+        return event.start < interval.end && event.end > interval.start
+    }
+
+    /// Builds a unique `CalendarEvent.id` across recurring occurrences, which
+    /// share the same `eventIdentifier`.
+    nonisolated static func occurrenceID(eventIdentifier: String?, occurrenceDate: Date?) -> String {
+        let base = eventIdentifier ?? UUID().uuidString
+        guard let occurrenceDate else { return base }
+        return "\(base)@\(Int64(occurrenceDate.timeIntervalSinceReferenceDate.rounded()))"
     }
 
     private func events(in interval: DateInterval) -> [CalendarEvent] {
@@ -119,14 +153,16 @@ final class CalendarEventsService: ObservableObject {
         let predicate = activeStore.predicateForEvents(withStart: interval.start,
                                                        end: interval.end,
                                                        calendars: calendars)
-        return activeStore.events(matching: predicate).map { event in
-            CalendarEvent(
-                id: event.eventIdentifier ?? UUID().uuidString,
+        return activeStore.events(matching: predicate).compactMap { event in
+            let item = CalendarEvent(
+                id: Self.occurrenceID(eventIdentifier: event.eventIdentifier,
+                                      occurrenceDate: event.occurrenceDate ?? event.startDate),
                 title: event.title ?? "",
                 start: event.startDate ?? interval.start,
                 end: event.endDate ?? interval.start,
                 isAllDay: event.isAllDay,
                 calendarColor: event.calendar?.color ?? .secondaryLabelColor)
+            return Self.intersects(item, interval: interval) ? item : nil
         }
     }
 }

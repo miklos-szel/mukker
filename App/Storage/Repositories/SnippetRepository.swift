@@ -142,31 +142,43 @@ final class SnippetRepository {
 
             guard let cid = collection.id else { return collection }
 
+            // Fetch existing snippets for this collection once so importing up
+            // to 5,000 entries stays O(N+M) instead of issuing N unindexed queries.
+            let existingRows = try Snippet
+                .filter(Snippet.Columns.collectionId == cid)
+                .fetchAll(db)
+            var byUID: [String: Snippet] = [:]
+            byUID.reserveCapacity(existingRows.count)
+            for row in existingRows {
+                if let uid = row.uid, !uid.isEmpty {
+                    byUID[uid] = row
+                }
+            }
+
+            let now = Date()
             for snip in incoming {
-                let now = Date()
-                if let uid = snip.uid,
-                   let existingSnippet = try Snippet
-                    .filter(Snippet.Columns.collectionId == cid)
-                    .filter(Snippet.Columns.uid == uid)
-                    .fetchOne(db) {
-                    var update = existingSnippet
+                let normalizedUID = (snip.uid?.isEmpty == false) ? snip.uid : nil
+                if let uid = normalizedUID, var update = byUID[uid] {
                     update.name = snip.name
                     update.keyword = snip.keyword
                     update.content = snip.content
                     update.updatedAt = now
                     try update.update(db)
+                    byUID[uid] = update
                 } else {
+                    let uid = normalizedUID ?? UUID().uuidString
                     var s = Snippet(
                         id: nil,
                         collectionId: cid,
                         name: snip.name,
                         keyword: snip.keyword,
                         content: snip.content,
-                        uid: snip.uid ?? UUID().uuidString,
+                        uid: uid,
                         createdAt: now,
                         updatedAt: now
                     )
                     try s.insert(db)
+                    byUID[uid] = s
                 }
             }
             return collection

@@ -41,21 +41,35 @@ enum EditorCursors {
 }
 
 extension View {
-    /// Shows `tool`'s cursor while the pointer is over this view.
-    ///
-    /// Built on `onContinuousHover` + `NSCursor.set()` rather than cursor rects or
-    /// a `push`/`pop` pair: an `NSTrackingArea` competes with the SwiftUI hosting
-    /// view's own hit testing (and with the enclosing `ScrollView`), and a
-    /// push/pop stack goes out of balance whenever a gesture ends outside the view.
-    /// Re-asserting `set()` on each move is cheap and self-correcting.
+    /// Shows `tool`'s cursor while the pointer is over this view, and refreshes
+    /// it immediately when the tool or panning state changes while hovered.
     func editorCursor(tool: Tool, panning: Bool) -> some View {
-        onContinuousHover { phase in
-            switch phase {
-            case .active:
-                EditorCursors.cursor(for: tool, panning: panning).set()
-            case .ended:
-                NSCursor.arrow.set()
+        modifier(EditorCursorModifier(tool: tool, panning: panning))
+    }
+}
+
+private struct EditorCursorModifier: ViewModifier {
+    let tool: Tool
+    let panning: Bool
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .onContinuousHover { phase in
+                switch phase {
+                case .active:
+                    isHovered = true
+                    EditorCursors.cursor(for: tool, panning: panning).set()
+                case .ended:
+                    isHovered = false
+                    NSCursor.arrow.set()
+                }
             }
-        }
+            .onChange(of: tool) { _, newTool in
+                if isHovered { EditorCursors.cursor(for: newTool, panning: panning).set() }
+            }
+            .onChange(of: panning) { _, newPanning in
+                if isHovered { EditorCursors.cursor(for: tool, panning: newPanning).set() }
+            }
     }
 }

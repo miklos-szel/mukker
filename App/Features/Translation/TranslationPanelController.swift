@@ -33,6 +33,10 @@ final class TranslationPanel: NSPanel {
     var onEscape: (() -> Void)?
     /// ⌘↩: translate the source field again.
     var onSubmit: (() -> Void)?
+    /// ⌘+ / ⌘−: step font size up or down.
+    var onAdjustFontSize: ((Double) -> Void)?
+    /// ⌘0: reset font size to default.
+    var onResetFontSize: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -63,7 +67,7 @@ final class TranslationPanel: NSPanel {
     /// The app has no Edit menu, so the standard editing shortcuts never
     /// resolve on their own — route them to whatever text view has focus.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
         guard flags == .command || flags == [.command, .shift] else {
             return super.performKeyEquivalent(with: event)
         }
@@ -78,6 +82,15 @@ final class TranslationPanel: NSPanel {
         case ("z", true): action = Selector(("redo:"))
         case ("w", false):
             onDismiss?()
+            return true
+        case ("=", false), ("+", false), ("+", true), ("=", true):
+            onAdjustFontSize?(1)
+            return true
+        case ("-", false), ("_", true):
+            onAdjustFontSize?(-1)
+            return true
+        case ("0", false):
+            onResetFontSize?()
             return true
         default: action = nil
         }
@@ -211,6 +224,12 @@ final class TranslationPanelController {
             let service = TranslationService.shared
             guard !service.state.isRunning else { return }
             service.translateDraft(to: service.state.language ?? .english)
+        }
+        panel.onAdjustFontSize = { [weak self] delta in
+            self?.settings.stepFontSize(by: delta)
+        }
+        panel.onResetFontSize = { [weak self] in
+            self?.settings.resetFontSize()
         }
         let root = TranslationView(onClose: { [weak self] in self?.close() })
         let host = NSHostingView(rootView: root)

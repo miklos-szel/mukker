@@ -11,8 +11,6 @@ struct PermissionsPane: View {
     @State private var microphone = false
     @State private var launchAtLogin = false
 
-    private let pollTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-
     var body: some View {
         Form {
             Section {
@@ -96,12 +94,20 @@ struct PermissionsPane: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear(perform: refresh)
-        .onReceive(pollTimer) { _ in refresh() }
+        .task {
+            while !Task.isCancelled {
+                refresh()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 
     private func refresh() {
+        let wasAccessible = accessibility
         accessibility = PermissionsService.shared.hasAccessibilityPermission
+        if accessibility && !wasAccessible {
+            FastAppendService.shared.syncMonitor()
+        }
         screenRecording = PermissionsService.shared.hasScreenRecordingPermission
         calendars = PermissionsService.shared.hasCalendarAccess
         microphone = PermissionsService.shared.hasMicrophonePermission
