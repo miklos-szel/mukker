@@ -46,13 +46,20 @@ final class PermissionsService {
         }
     }
 
+    private var didPromptScreenRecording = false
+    private var didPromptAccessibility = false
+
     /// Ensures Screen Recording access, prompting/guiding as needed. Returns the
     /// (possibly still-false) status so callers can bail out.
     @discardableResult
     func ensureScreenRecording() -> Bool {
         if hasScreenRecordingPermission { return true }
-        // First run triggers the system prompt; if still denied, guide to Settings.
-        if requestScreenRecordingPermission() { return true }
+        // First call triggers the async macOS TCC sheet — don't immediately
+        // stack our own modal alert on top of it.
+        if !didPromptScreenRecording {
+            didPromptScreenRecording = true
+            return requestScreenRecordingPermission()
+        }
         presentScreenRecordingDeniedAlert()
         return false
     }
@@ -84,7 +91,12 @@ final class PermissionsService {
     @discardableResult
     func ensureAccessibility(reason: String = "") -> Bool {
         if hasAccessibilityPermission { return true }
-        if requestAccessibilityPermission() { return true }
+        // First call shows macOS's own async TCC dialog; avoid stacking our
+        // modal alert on top of it.
+        if !didPromptAccessibility {
+            didPromptAccessibility = true
+            return requestAccessibilityPermission()
+        }
         presentAccessibilityDeniedAlert(reason: reason)
         return false
     }

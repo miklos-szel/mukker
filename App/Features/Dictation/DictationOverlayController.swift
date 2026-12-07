@@ -11,7 +11,11 @@ final class DictationOverlayController {
     static let shared = DictationOverlayController()
 
     private var panel: NSPanel?
+    private var hostingView: NSHostingView<DictationOverlayView>?
     private var cancellables: Set<AnyCancellable> = []
+
+    private static let compactSize = NSSize(width: 260, height: 44)
+    private static let noticeSize = NSSize(width: 360, height: 52)
 
     func start() {
         // `@Published` emits before storing, so read the emitted value.
@@ -23,25 +27,42 @@ final class DictationOverlayController {
 
     private func update(state: DictationService.State, enabled: Bool) {
         let show: Bool
+        let targetSize: NSSize
         switch state {
-        case .idle: show = false
-        case .notice: show = true   // shown even with the overlay off: it explains why nothing happened
-        case .recording, .transcribing: show = enabled
+        case .idle:
+            show = false
+            targetSize = Self.compactSize
+        case .notice:
+            // Shown even with the overlay off: it explains why nothing happened.
+            show = true
+            targetSize = Self.noticeSize
+        case .recording, .transcribing:
+            show = enabled
+            targetSize = Self.compactSize
         }
         guard show else {
             panel?.orderOut(nil)
             return
         }
-        let panel = self.panel ?? makePanel()
+        let panel = self.panel ?? makePanel(state: state, size: targetSize)
         self.panel = panel
+        // Pass the emitted state directly so the first frame never renders `.idle`
+        // (remember `$state` fires in `willSet`, before `service.state` updates).
+        hostingView?.rootView = DictationOverlayView(service: DictationService.shared,
+                                                     state: state,
+                                                     size: targetSize)
+        if panel.frame.size != targetSize {
+            panel.setContentSize(targetSize)
+            position(panel)
+        }
         if !panel.isVisible {
             position(panel)
             panel.orderFrontRegardless()
         }
     }
 
-    private func makePanel() -> NSPanel {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 260, height: 44),
+    private func makePanel(state: DictationService.State, size: NSSize) -> NSPanel {
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                             styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: true)
         panel.isFloatingPanel = true
@@ -52,8 +73,11 @@ final class DictationOverlayController {
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        let host = NSHostingView(rootView: DictationOverlayView(service: DictationService.shared))
+        let host = NSHostingView(rootView: DictationOverlayView(service: DictationService.shared,
+                                                                state: state,
+                                                                size: size))
         host.sizingOptions = []
+        hostingView = host
         panel.contentView = host
         return panel
     }
@@ -70,10 +94,17 @@ final class DictationOverlayController {
 
 private struct DictationOverlayView: View {
     @ObservedObject var service: DictationService
+    let state: DictationService.State
+    let size: NSSize
+
+    private var isNotice: Bool {
+        if case .notice = state { return true }
+        return false
+    }
 
     var body: some View {
         HStack(spacing: 10) {
-            switch service.state {
+            switch state {
             case .recording:
                 Circle().fill(Color.red).frame(width: 9, height: 9)
                 LevelMeter(level: service.level)
@@ -83,16 +114,25 @@ private struct DictationOverlayView: View {
                 Text("Transcribing…").font(.system(size: 12, weight: .medium))
             case .notice(let message):
                 Image(systemName: "exclamationmark.circle")
-                Text(message).font(.system(size: 12, weight: .medium)).lineLimit(2)
+                Text(message)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
             case .idle:
                 EmptyView()
             }
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 16)
-        .frame(width: 260, height: 44)
-        .background(Capsule().fill(Color.black.opacity(0.82)))
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
+        .padding(.horizontal, isNotice ? 18 : 16)
+        .frame(width: size.width, height: size.height)
+        .background(
+            RoundedRectangle(cornerRadius: isNotice ? 14 : size.height / 2, style: .continuous)
+                .fill(Color.black.opacity(0.84))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: isNotice ? 14 : size.height / 2, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.15), lineWidth: 1)
+        )
     }
 }
 

@@ -314,6 +314,33 @@ final class TranslationTests: XCTestCase {
         XCTAssertEqual(TranslationSettings(defaults: defaults).panelTopLeft, NSPoint(x: 120, y: 900))
     }
 
+    @MainActor
+    func testFontSizeDefaultsPersistsClampsAndSteps() {
+        let defaults = makeDefaults()
+        let settings = TranslationSettings(defaults: defaults)
+        XCTAssertEqual(settings.fontSize, TranslationSettings.defaultFontSize)
+
+        settings.fontSize = 18
+        XCTAssertEqual(TranslationSettings(defaults: defaults).fontSize, 18)
+
+        // Direct assignment and stored values both clamp to fontSizeRange.
+        settings.fontSize = 2
+        XCTAssertEqual(settings.fontSize, TranslationSettings.fontSizeRange.lowerBound)
+        settings.fontSize = 200
+        XCTAssertEqual(settings.fontSize, TranslationSettings.fontSizeRange.upperBound)
+
+        defaults.set(99.0, forKey: "translationFontSize")
+        let clamped = TranslationSettings(defaults: defaults)
+        XCTAssertEqual(clamped.fontSize, TranslationSettings.fontSizeRange.upperBound)
+
+        clamped.resetFontSize()
+        XCTAssertEqual(clamped.fontSize, TranslationSettings.defaultFontSize)
+        clamped.stepFontSize(by: 2)
+        XCTAssertEqual(clamped.fontSize, TranslationSettings.defaultFontSize + 2)
+        clamped.stepFontSize(by: -100)
+        XCTAssertEqual(clamped.fontSize, TranslationSettings.fontSizeRange.lowerBound)
+    }
+
     // MARK: - Languages and backends
 
     func testLanguageLabels() {

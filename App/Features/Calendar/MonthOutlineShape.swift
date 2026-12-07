@@ -18,13 +18,17 @@ struct MonthOutlineShape: Shape {
     let span: ClosedRange<Int>
     let cell: CGSize
     var cornerRadius: CGFloat = 7
+    /// Inward offset applied to every edge (e.g. `lineWidth / 2`) so a centered
+    /// stroke stays strictly within the grid bounds.
+    var inset: CGFloat = 0
 
     /// Clockwise corners of the staircase, in the grid's own coordinates (y grows
     /// down). Four points when the month fills both its first and last row, six
     /// when one of them is partial, eight when both are.
     nonisolated static func corners(span: ClosedRange<Int>,
                                     cell: CGSize,
-                                    columns: Int = CalendarGrid.columns) -> [CGPoint] {
+                                    columns: Int = CalendarGrid.columns,
+                                    inset: CGFloat = 0) -> [CGPoint] {
         let firstRow = span.lowerBound / columns
         let firstColumn = span.lowerBound % columns
         let lastRow = span.upperBound / columns
@@ -37,29 +41,29 @@ struct MonthOutlineShape: Shape {
         // A real month spans at least four rows; a single-row span would make the
         // polygon below fold over itself, so it degenerates to a plain rectangle.
         guard lastRow > firstRow else {
-            return [CGPoint(x: x(firstColumn), y: y(firstRow)),
-                    CGPoint(x: x(lastColumn), y: y(firstRow)),
-                    CGPoint(x: x(lastColumn), y: y(firstRow + 1)),
-                    CGPoint(x: x(firstColumn), y: y(firstRow + 1))]
+            return [CGPoint(x: x(firstColumn) + inset, y: y(firstRow) + inset),
+                    CGPoint(x: x(lastColumn) - inset, y: y(firstRow) + inset),
+                    CGPoint(x: x(lastColumn) - inset, y: y(firstRow + 1) - inset),
+                    CGPoint(x: x(firstColumn) + inset, y: y(firstRow + 1) - inset)]
         }
 
-        var points = [CGPoint(x: x(firstColumn), y: y(firstRow)),
-                      CGPoint(x: x(columns), y: y(firstRow))]
+        var points = [CGPoint(x: x(firstColumn) + inset, y: y(firstRow) + inset),
+                      CGPoint(x: x(columns) - inset, y: y(firstRow) + inset)]
         if lastColumn < columns {
-            points.append(CGPoint(x: x(columns), y: y(lastRow)))
-            points.append(CGPoint(x: x(lastColumn), y: y(lastRow)))
+            points.append(CGPoint(x: x(columns) - inset, y: y(lastRow) - inset))
+            points.append(CGPoint(x: x(lastColumn) - inset, y: y(lastRow) - inset))
         }
-        points.append(CGPoint(x: x(lastColumn), y: y(lastRow + 1)))
-        points.append(CGPoint(x: x(0), y: y(lastRow + 1)))
+        points.append(CGPoint(x: x(lastColumn) - inset, y: y(lastRow + 1) - inset))
+        points.append(CGPoint(x: x(0) + inset, y: y(lastRow + 1) - inset))
         if firstColumn > 0 {
-            points.append(CGPoint(x: x(0), y: y(firstRow + 1)))
-            points.append(CGPoint(x: x(firstColumn), y: y(firstRow + 1)))
+            points.append(CGPoint(x: x(0) + inset, y: y(firstRow + 1) + inset))
+            points.append(CGPoint(x: x(firstColumn) + inset, y: y(firstRow + 1) + inset))
         }
         return points
     }
 
     func path(in rect: CGRect) -> Path {
-        let points = Self.corners(span: span, cell: cell)
+        let points = Self.corners(span: span, cell: cell, inset: inset)
         guard points.count >= 4 else { return Path() }
         let radius = min(cornerRadius, Self.shortestEdge(points) / 2)
 

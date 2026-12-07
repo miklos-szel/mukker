@@ -6,13 +6,16 @@ struct PopupRootView: View {
     @ObservedObject private var settings = ClipboardSettings.shared
 
     var body: some View {
+        let bezelInset = settings.popupBezelEnabled ? max(0, settings.popupBezelWidth) : 0
         GeometryReader { geo in
             VStack(spacing: 0) {
                 PopupHeader()
                 if let col = vm.currentCollection {
                     PopupBreadcrumb(collection: col)
                 }
-                Divider().background(PopupTheme.divider)
+                Rectangle()
+                    .fill(PopupTheme.divider)
+                    .frame(height: 1)
                 HStack(spacing: 0) {
                     PopupResultList()
                         .frame(width: geo.size.width * PopupWindowController.listWidthFraction)
@@ -25,6 +28,7 @@ struct PopupRootView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
+        .padding(bezelInset)
         .background(PopupPalette.panel)
         .clipShape(.rect(cornerRadius: 10))
         .overlay {
@@ -83,6 +87,8 @@ struct PopupBreadcrumb: View {
             Text(collection.name)
                 .fontWeight(.semibold)
                 .foregroundStyle(PopupTheme.primaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
             Spacer()
         }
         .font(.system(size: 13))

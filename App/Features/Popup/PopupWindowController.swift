@@ -161,18 +161,20 @@ final class PopupWindowController {
         // on every show (the panel + view model are reused). Done after the window is
         // visible so we win any cache refresh that was queued before the show.
         DispatchQueue.main.async { [weak self, weak panel] in
-            guard let self, let panel else { return }
+            guard let self, let panel, self.isShown else { return }
             // Re-assert once: if activation raced us and the panel did not end
             // up front and key, put it there. Guarded by `isShown` so an
             // intentional close in the meantime wins.
-            if isShown, !panel.isVisible || !panel.isKeyWindow {
+            if !panel.isVisible || !panel.isKeyWindow {
                 Log.hotkey.info("popup show: re-asserting front (visible=\(panel.isVisible) key=\(panel.isKeyWindow))")
                 panel.makeKeyAndOrderFront(nil)
             }
             if let field = Self.firstTextField(in: panel.contentView) {
                 panel.makeFirstResponder(field)
             }
-            self.viewModel.selectFirstRow()
+            if self.viewModel.selectedId == nil {
+                self.viewModel.selectFirstRow()
+            }
         }
     }
 

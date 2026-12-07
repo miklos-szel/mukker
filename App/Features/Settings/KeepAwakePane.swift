@@ -13,8 +13,6 @@ struct KeepAwakePane: View {
     @ObservedObject private var settings = KeepAwakeSettings.shared
     @State private var status = ""
 
-    private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-
     var body: some View {
         Form {
             Section {
@@ -60,7 +58,13 @@ struct KeepAwakePane: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear { status = service.statusText }
-        .onReceive(tick) { _ in status = service.statusText }
+        .task(id: service.isActive) {
+            status = service.statusText
+            guard service.isActive else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                status = service.statusText
+            }
+        }
     }
 }

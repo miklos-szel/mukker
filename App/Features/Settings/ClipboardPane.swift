@@ -38,13 +38,15 @@ struct ClipboardPane: View {
                 Toggle("Custom background color", isOn: $settings.popupCustomBackgroundEnabled)
                 if settings.popupCustomBackgroundEnabled {
                     LabeledContent("Background color") {
-                        BorderedColorWell(selection: $settings.popupBackgroundColor)
+                        BorderedColorWell(selection: $settings.popupBackgroundColor,
+                                          label: "Popup background color")
                     }
                 }
                 Toggle("Bezel around popup", isOn: $settings.popupBezelEnabled)
                 if settings.popupBezelEnabled {
                     LabeledContent("Bezel color") {
-                        BorderedColorWell(selection: $settings.popupBezelColor)
+                        BorderedColorWell(selection: $settings.popupBezelColor,
+                                          label: "Popup bezel color")
                     }
                     LabeledContent("Bezel width") {
                         HStack(spacing: 8) {
@@ -52,8 +54,9 @@ struct ClipboardPane: View {
                                 .frame(width: 150)
                                 .accessibilityLabel("Bezel width")
                             Text("\(Int(settings.popupBezelWidth.rounded())) pt")
-                                .font(.system(size: 11).monospacedDigit())
+                                .font(.callout.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .frame(width: 48, alignment: .trailing)
                         }
                     }
                 }
@@ -140,10 +143,12 @@ struct SettingsFootnote: View {
 /// border of its own in a grouped form, so a white color vanished into the row.
 struct BorderedColorWell: View {
     @Binding var selection: Color
+    var label: String = "Color"
 
     var body: some View {
-        ColorPicker("", selection: $selection, supportsOpacity: true)
+        ColorPicker(label, selection: $selection, supportsOpacity: true)
             .labelsHidden()
+            .accessibilityLabel(label)
             // Outline the swatch itself (inside the well's own light ring).
             .overlay {
                 Capsule()

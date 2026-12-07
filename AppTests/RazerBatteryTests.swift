@@ -21,6 +21,7 @@ final class RazerBatteryTests: XCTestCase {
         var bytes = request
         bytes[0] = status
         bytes[9] = value
+        bytes[88] = RazerBattery.crc(bytes)
         return bytes
     }
 
@@ -40,6 +41,10 @@ final class RazerBatteryTests: XCTestCase {
         other[7] = 0x84
         XCTAssertEqual(RazerBattery.parse(response: other, request: request), .failure(.mismatch))
         XCTAssertEqual(RazerBattery.parse(response: [0x02], request: request), .failure(.badLength))
+
+        var corrupted = response(to: request, status: 0x02, value: 200)
+        corrupted[88] ^= 0xFF
+        XCTAssertEqual(RazerBattery.parse(response: corrupted, request: request), .failure(.badCRC))
     }
 
     func testPercentScale() {

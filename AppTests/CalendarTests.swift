@@ -358,8 +358,40 @@ final class CalendarSettingsTests: XCTestCase {
         settings.firstWeekday = .saturday
         XCTAssertEqual(settings.displayCalendar.firstWeekday, 7)
 
+        settings.firstWeekday = .monday
+        XCTAssertEqual(settings.displayCalendar.firstWeekday, 2)
+        XCTAssertEqual(settings.displayCalendar.minimumDaysInFirstWeek, 4)
+
         settings.firstWeekday = .system
         XCTAssertEqual(settings.displayCalendar.firstWeekday, Calendar.current.firstWeekday)
+    }
+
+    func testCalendarEventBoundaryIntersectionAndOccurrenceIDs() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let dayStart = cal.date(from: DateComponents(year: 2026, month: 9, day: 2))!
+        let dayEnd = cal.date(byAdding: .day, value: 1, to: dayStart)!
+        let interval = DateInterval(start: dayStart, end: dayEnd)
+
+        let endingAtMidnight = CalendarEvent(
+            id: "1", title: "Prev", start: dayStart.addingTimeInterval(-3600),
+            end: dayStart, isAllDay: false, calendarColor: .systemBlue
+        )
+        let startingNextMidnight = CalendarEvent(
+            id: "2", title: "Next", start: dayEnd,
+            end: dayEnd.addingTimeInterval(3600), isAllDay: false, calendarColor: .systemBlue
+        )
+        let inside = CalendarEvent(
+            id: "3", title: "Today", start: dayStart.addingTimeInterval(3600),
+            end: dayStart.addingTimeInterval(7200), isAllDay: false, calendarColor: .systemBlue
+        )
+        XCTAssertFalse(CalendarEventsService.intersects(endingAtMidnight, interval: interval))
+        XCTAssertFalse(CalendarEventsService.intersects(startingNextMidnight, interval: interval))
+        XCTAssertTrue(CalendarEventsService.intersects(inside, interval: interval))
+
+        let id1 = CalendarEventsService.occurrenceID(eventIdentifier: "recur", occurrenceDate: dayStart)
+        let id2 = CalendarEventsService.occurrenceID(eventIdentifier: "recur", occurrenceDate: dayEnd)
+        XCTAssertNotEqual(id1, id2)
     }
 }
 

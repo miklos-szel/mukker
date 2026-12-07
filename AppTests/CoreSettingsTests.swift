@@ -1,6 +1,7 @@
 import XCTest
 import AppKit
 import HotKey
+import SwiftUI
 @testable import AppCore
 
 final class CoreSettingsTests: XCTestCase {
@@ -213,5 +214,39 @@ final class CoreSettingsTests: XCTestCase {
         let image = solidImage(.red, size: 100)
         let scaled = ImageExporter.downscaled(image, by: 1)
         XCTAssertEqual(scaled.width, 100)
+    }
+
+    // MARK: - ShortcutRecorderField & Color+Hex & ScrollMaxHeight
+
+    func testShortcutRecorderDisplayTitleHandlesAKey() {
+        // Carbon kVK_ANSI_A is 0 — must display the shortcut, not "Record Shortcut".
+        let cmdShiftA = KeyCombo(key: .a, modifiers: [.command, .shift])
+        XCTAssertEqual(cmdShiftA.carbonKeyCode, 0)
+        XCTAssertEqual(ShortcutRecorderField.displayTitle(for: cmdShiftA), cmdShiftA.description)
+        XCTAssertNotEqual(ShortcutRecorderField.displayTitle(for: cmdShiftA), "Record Shortcut")
+
+        let empty = KeyCombo(carbonKeyCode: 0, carbonModifiers: 0)
+        XCTAssertEqual(ShortcutRecorderField.displayTitle(for: empty), "Record Shortcut")
+    }
+
+    func testColorHexClampsWideGamutAndRejectsInvalidPrefix() {
+        // Extended sRGB color with out-of-gamut channels must still serialize to 8 hex digits.
+        let wide = Color(NSColor(colorSpace: .extendedSRGB, components: [1.3, -0.2, 0.5, 1.0], count: 4))
+        let hex = wide.hexRGBA
+        XCTAssertEqual(hex.count, 9) // "#RRGGBBAA"
+        XCTAssertNotNil(Color(hex: hex))
+
+        XCTAssertNil(Color(hex: "+12345"))
+        XCTAssertNil(Color(hex: "#+12345"))
+        XCTAssertNotNil(Color(hex: "#FF8A00FF"))
+    }
+
+    @MainActor
+    func testScrollMaxHeightClampsOutOfBoundsValues() {
+        let settings = CaptureSettings(defaults: makeDefaults())
+        settings.scrollMaxHeight = -500
+        XCTAssertEqual(settings.scrollMaxHeight, CaptureSettings.scrollMaxHeightRange.lowerBound)
+        settings.scrollMaxHeight = 999_999_999
+        XCTAssertEqual(settings.scrollMaxHeight, CaptureSettings.scrollMaxHeightRange.upperBound)
     }
 }

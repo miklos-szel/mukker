@@ -38,7 +38,8 @@ enum BandwidthFormat {
         -> (received: String, sent: String, total: String) {
         let total = received &+ sent
         let units: [(Double, String)] = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]
-        guard let (divisor, unit) = units.first(where: { Double(total) >= $0.0 * 0.995 }) else {
+        // Two-decimal rounding crosses 1000.00 at 999.995 (not 995.00).
+        guard let (divisor, unit) = units.first(where: { Double(total) >= $0.0 * 0.999995 }) else {
             func bytes(_ value: UInt64) -> String { value.formatted(.number.locale(locale)) }
             return (bytes(received), bytes(sent), "\(bytes(total)) B")
         }

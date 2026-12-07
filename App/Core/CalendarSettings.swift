@@ -165,10 +165,16 @@ final class CalendarSettings: ObservableObject {
     }
 
     /// The calendar every date calculation in the feature goes through, so the
-    /// first-day-of-week override applies in one place.
+    /// first-day-of-week override applies in one place. When Monday is forced,
+    /// also set `minimumDaysInFirstWeek = 4` so week numbers match ISO 8601.
     var displayCalendar: Calendar {
         var calendar = Calendar.current
-        if firstWeekday != .system { calendar.firstWeekday = firstWeekday.rawValue }
+        if firstWeekday != .system {
+            calendar.firstWeekday = firstWeekday.rawValue
+            if firstWeekday == .monday {
+                calendar.minimumDaysInFirstWeek = 4
+            }
+        }
         return calendar
     }
 

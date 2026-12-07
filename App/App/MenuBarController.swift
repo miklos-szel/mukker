@@ -105,11 +105,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         refreshStatusItem()
 
-        // The icon carries the Keep Awake state. The service publishes on toggle
-        // and once a minute while counting down — exactly the cadence we want,
-        // and the reason it is deliberately throttled (see KeepAwakeService).
+        // The app glyph carries the Keep Awake state only when the date glyph
+        // is off; skip redundant status-bar redraws on Keep Awake's 60 s ticks
+        // while the date is shown.
         KeepAwakeService.shared.objectWillChange
-            .merge(with: CalendarSettings.shared.objectWillChange)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] in
+                guard !CalendarSettings.shared.showsDateInMenuBar else { return }
+                self?.refreshStatusItem()
+            }
+            .store(in: &cancellables)
+        CalendarSettings.shared.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] in self?.refreshStatusItem() }
             .store(in: &cancellables)
@@ -249,8 +255,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         guard let midnight = calendar.nextDate(after: Date(),
                                                matching: DateComponents(hour: 0, minute: 0, second: 2),
                                                matchingPolicy: .nextTime) else { return }
-        let timer = Timer(fire: midnight, interval: 0, repeats: false) { _ in
-            MainActor.assumeIsolated { [weak self] in self?.dayDidChange() }
+        let timer = Timer(fire: midnight, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dayDidChange() }
         }
         // `.common` so it still fires while a menu is open.
         RunLoop.main.add(timer, forMode: .common)
@@ -296,8 +302,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// loop and never drains the main dispatch queue.
     private func makeMenuWindowsOpaqueSoon() {
         makeMenuWindowsOpaque()
-        let timer = Timer(timeInterval: 0, repeats: false) { _ in
-            MainActor.assumeIsolated { self.makeMenuWindowsOpaque() }
+        let timer = Timer(timeInterval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.makeMenuWindowsOpaque() }
         }
         RunLoop.main.add(timer, forMode: .common)
     }
@@ -548,13 +554,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func networkRowTitle(_ name: String, _ counters: InterfaceCounters) -> NSAttributedString {
         let parts = BandwidthFormat.volumeParts(received: counters.received, sent: counters.sent)
+        let menuFont = NSFont.menuFont(ofSize: 0)
         let text = NSMutableAttributedString(string: name, attributes: [
-            .font: NSFont.menuFont(ofSize: 0),
+            .font: menuFont,
             .paragraphStyle: networkColumns.paragraphStyle
         ])
         text.append(NSAttributedString(string: "\t\(parts.received)\t\(parts.sent)\t\(parts.total)",
                                        attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: menuFont.pointSize, weight: .regular),
             .paragraphStyle: networkColumns.paragraphStyle
         ]))
         return text
@@ -585,12 +592,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private func fillMouseRows(_ reading: MouseBatteryReading) {
         guard let rows = mouseRows else { return }
         let threshold = MouseBatterySettings.shared.lowThreshold
+        let menuFont = NSFont.menuFont(ofSize: 0)
         let text = NSMutableAttributedString(string: reading.modelName + "  ", attributes: [
-            .font: NSFont.menuFont(ofSize: 0)
+            .font: menuFont
         ])
         if let percent = reading.percent {
             text.append(NSAttributedString(string: "\(percent)%", attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .semibold),
+                .font: NSFont.monospacedDigitSystemFont(ofSize: menuFont.pointSize, weight: .semibold),
                 .foregroundColor: MouseBatteryService.color(for: percent, threshold: threshold)
             ]))
             if reading.isCharging {
@@ -620,8 +628,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// Rewrites the open submenu when a read lands. `reading` is the value
     /// just emitted (the property still holds the previous one).
     private func updateMouseRows(_ reading: MouseBatteryReading?) {
-        guard let reading, mouseRows != nil else { return }
-        fillMouseRows(reading)
+        guard isMouseMenuOpen, let rows = mouseRows else { return }
+        if let reading {
+            fillMouseRows(reading)
+        } else {
+            rows.level.attributedTitle = NSAttributedString(
+                string: "Mouse disconnected",
+                attributes: [.font: NSFont.menuFont(ofSize: 0),
+                             .foregroundColor: NSColor.secondaryLabelColor])
+            rows.level.image = nil
+            rows.detail.title = ""
+        }
     }
 
     // MARK: - Events
@@ -664,15 +681,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private static func eventTitle(_ event: CalendarEvent) -> NSAttributedString {
+        let menuFont = NSFont.menuFont(ofSize: 0)
         let text = NSMutableAttributedString()
-        let time = event.isAllDay ? "all-day" : Self.timeFormatter.string(from: event.start)
+        let time = event.isAllDay ? "all-day" : Self.timeFormatter.formatter().string(from: event.start)
         text.append(NSAttributedString(string: time, attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: menuFont.pointSize, weight: .regular),
             .foregroundColor: NSColor.secondaryLabelColor
         ]))
         text.append(NSAttributedString(string: "  " + (event.title.isEmpty ? "(no title)" : event.title),
                                        attributes: [
-            .font: NSFont.menuFont(ofSize: 0),
+            .font: menuFont,
             .foregroundColor: NSColor.labelColor
         ]))
         return text
@@ -689,12 +707,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return image
     }
 
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
+    private static let timeFormatter = CachedDateFormatter { formatter in
         formatter.dateStyle = .none
         formatter.timeStyle = .short
-        return formatter
-    }()
+    }
 
     /// Swaps the event rows in the open menu when the selected day changes.
     private func replaceEventItems() {

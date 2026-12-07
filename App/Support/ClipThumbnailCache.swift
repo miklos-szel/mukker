@@ -52,9 +52,25 @@ final class ClipThumbnailCache {
     /// Preview-sized image (long edge ≤ `previewMaxPixels`); nil when unreadable.
     func fullImage(forPath path: String) -> NSImage? {
         if let hit = previews.object(forKey: path as NSString) { return hit }
-        guard let image = Self.decode(path: path, maxPixels: { _ in Self.previewMaxPixels }) else { return nil }
+        guard let image = Self.decodePreview(path: path) else { return nil }
         previews.setObject(image, forKey: path as NSString)
         return image
+    }
+
+    /// Returns a cached preview immediately without disk I/O, or nil on miss.
+    func cachedFullImage(forPath path: String) -> NSImage? {
+        previews.object(forKey: path as NSString)
+    }
+
+    /// Stores a background-decoded preview image in the cache.
+    func storeFullImage(_ image: NSImage, forPath path: String) {
+        previews.setObject(image, forKey: path as NSString)
+    }
+
+    /// Pure off-main preview decoder so callers can decode on a background task
+    /// and then store the result on `@MainActor`.
+    nonisolated static func decodePreview(path: String) -> NSImage? {
+        decode(path: path, maxPixels: { _ in previewMaxPixels })
     }
 
     /// Long-edge pixel bound that gives the short edge `rowThumbnailPixels`.
@@ -66,7 +82,7 @@ final class ClipThumbnailCache {
 
     /// Decodes the image at `path` downsampled so its long edge is at most the
     /// bound `maxPixels` returns for the image's pixel size (never upscaled).
-    private static func decode(path: String, maxPixels: (CGSize) -> CGFloat) -> NSImage? {
+    private nonisolated static func decode(path: String, maxPixels: (CGSize) -> CGFloat) -> NSImage? {
         let url = URL(fileURLWithPath: path) as CFURL
         guard let source = CGImageSourceCreateWithURL(url, [kCGImageSourceShouldCache: false] as CFDictionary),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],

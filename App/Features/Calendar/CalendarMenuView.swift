@@ -16,7 +16,12 @@ struct CalendarMenuView: View {
     /// so the grid fills the menu instead of floating in it.
     private let cell = CGSize(width: 26, height: 24)
     private let weekNumberWidth: CGFloat = 18
+    private let weekNumberGap: CGFloat = 4
     private let horizontalPadding: CGFloat = 13
+
+    private var weekGutterWidth: CGFloat {
+        settings.showsWeekNumbers ? (weekNumberWidth + weekNumberGap) : 0
+    }
 
     init(model: CalendarMenuModel) {
         self.model = model
@@ -33,8 +38,7 @@ struct CalendarMenuView: View {
         // A fixed width inside a hosting view AppKit stretches to the menu's own
         // (the menu is as wide as its widest text item), so the calendar sits
         // centred in whatever is left over rather than pinned to one edge.
-        .frame(width: horizontalPadding * 2 + cell.width * CGFloat(CalendarGrid.columns)
-               + (settings.showsWeekNumbers ? weekNumberWidth : 0),
+        .frame(width: horizontalPadding * 2 + cell.width * CGFloat(CalendarGrid.columns) + weekGutterWidth,
                alignment: .leading)
     }
 
@@ -46,23 +50,17 @@ struct CalendarMenuView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
             Spacer(minLength: 8)
-            pager("arrowtriangle.left.fill", help: "Previous month") { model.showPreviousMonth() }
-            pager("circle.fill", size: 6, help: "Today") { model.goToToday() }
-                .opacity(model.isShowingOtherMonth ? 1 : 0.35)
-            pager("arrowtriangle.right.fill", help: "Next month") { model.showNextMonth() }
+            CalendarPagerButton(symbol: "arrowtriangle.left.fill", size: 9, help: "Previous month") {
+                model.showPreviousMonth()
+            }
+            CalendarPagerButton(symbol: "circle.fill", size: 6, help: "Today") {
+                model.goToToday()
+            }
+            .opacity((model.isShowingOtherMonth || !model.isTodaySelected) ? 1 : 0.35)
+            CalendarPagerButton(symbol: "arrowtriangle.right.fill", size: 9, help: "Next month") {
+                model.showNextMonth()
+            }
         }
-    }
-
-    private func pager(_ symbol: String, size: CGFloat = 9,
-                       help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: size, weight: .semibold))
-                .frame(width: 18, height: 16)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(help)
     }
 
     // MARK: - Grid
@@ -79,7 +77,7 @@ struct CalendarMenuView: View {
     private var weekdayHeader: some View {
         HStack(spacing: 0) {
             if settings.showsWeekNumbers {
-                Color.clear.frame(width: weekNumberWidth, height: 1)
+                Color.clear.frame(width: weekGutterWidth, height: 1)
             }
             ForEach(Array(model.weekdaySymbols.enumerated()), id: \.offset) { _, symbol in
                 Text(symbol)
@@ -95,9 +93,10 @@ struct CalendarMenuView: View {
                 HStack(spacing: 0) {
                     if settings.showsWeekNumbers {
                         Text(weekNumber(row))
-                            .font(.system(size: 8.5))
+                            .font(.system(size: 8.5).monospacedDigit())
                             .foregroundStyle(.tertiary)
-                            .frame(width: weekNumberWidth)
+                            .frame(width: weekNumberWidth, alignment: .trailing)
+                            .padding(.trailing, weekNumberGap)
                     }
                     ForEach(days(inRow: row)) { day in
                         dayCell(day)
@@ -109,13 +108,15 @@ struct CalendarMenuView: View {
 
     /// The frame around the month itself. Sized to the week rows and offset past
     /// the week-number gutter, so it lands exactly on the day cells' boundaries.
+    /// Inset by half the stroke width so the outline stays cleanly within bounds.
     @ViewBuilder private var monthOutline: some View {
         if let span = CalendarGrid.monthSpan(in: model.days) {
-            MonthOutlineShape(span: span, cell: cell)
-                .stroke(Color.primary.opacity(0.8), lineWidth: 1.5)
+            let strokeWidth: CGFloat = 1.5
+            MonthOutlineShape(span: span, cell: cell, inset: strokeWidth / 2)
+                .stroke(Color.primary.opacity(0.8), lineWidth: strokeWidth)
                 .frame(width: cell.width * CGFloat(CalendarGrid.columns),
                        height: cell.height * CGFloat(CalendarGrid.rows))
-                .offset(x: settings.showsWeekNumbers ? weekNumberWidth : 0)
+                .offset(x: weekGutterWidth)
                 // The day cells underneath are buttons; the frame is decoration.
                 .allowsHitTesting(false)
         }
@@ -133,14 +134,56 @@ struct CalendarMenuView: View {
     }
 
     private func dayCell(_ day: CalendarDay) -> some View {
-        let isSelected = day.date == model.selectedDay
-        let hasEvents = model.daysWithEvents.contains(day.date)
-        return Button {
-            model.selectAndFollow(day)
-        } label: {
+        CalendarDayButton(
+            day: day,
+            cell: cell,
+            isSelected: day.date == model.selectedDay,
+            hasEvents: model.daysWithEvents.contains(day.date),
+            accessibilityLabel: model.accessibilityLabel(for: day, hasEvents: model.daysWithEvents.contains(day.date)),
+            action: { model.selectAndFollow(day) }
+        )
+    }
+}
+
+private struct CalendarPagerButton: View {
+    let symbol: String
+    let size: CGFloat
+    let help: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .semibold))
+                .frame(width: 18, height: 16)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(isHovered ? Color.primary.opacity(0.1) : .clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(help)
+        .accessibilityLabel(help)
+    }
+}
+
+private struct CalendarDayButton: View {
+    let day: CalendarDay
+    let cell: CGSize
+    let isSelected: Bool
+    let hasEvents: Bool
+    let accessibilityLabel: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
             ZStack {
                 RoundedRectangle(cornerRadius: 5)
-                    .fill(day.isToday ? Color.accentColor : .clear)
+                    .fill(day.isToday ? Color.accentColor : (isHovered ? Color.primary.opacity(0.08) : .clear))
                     .padding(1.5)
                 RoundedRectangle(cornerRadius: 5)
                     .strokeBorder(Color.accentColor, lineWidth: 1.5)
@@ -148,7 +191,7 @@ struct CalendarMenuView: View {
                     .opacity(isSelected && !day.isToday ? 1 : 0)
                 Text("\(day.day)")
                     .font(.system(size: 12, weight: day.isToday ? .semibold : .regular))
-                    .foregroundStyle(foreground(for: day))
+                    .foregroundStyle(foreground)
                 // The event marker hangs below the number rather than displacing
                 // it, so rows with and without events line up.
                 Circle()
@@ -161,9 +204,12 @@ struct CalendarMenuView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private func foreground(for day: CalendarDay) -> Color {
+    private var foreground: Color {
         if day.isToday { return .white }
         return day.isInMonth ? .primary : .secondary.opacity(0.55)
     }

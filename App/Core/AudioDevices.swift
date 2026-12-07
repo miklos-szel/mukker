@@ -31,8 +31,9 @@ enum AudioDevices {
         guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
         var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
         guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return [] }
-        return ids.compactMap { id in
-            guard inputChannelCount(of: id) > 0, let uid = uid(of: id) else { return nil }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        return ids.prefix(count).compactMap { id in
+            guard id != kAudioObjectUnknown, inputChannelCount(of: id) > 0, let uid = uid(of: id) else { return nil }
             return Device(id: id, uid: uid, name: name(of: id) ?? uid)
         }
     }
@@ -71,10 +72,13 @@ enum AudioDevices {
             mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain)
-        var value: CFString?
-        var size = UInt32(MemoryLayout<CFString?>.size)
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr else { return nil }
-        return value as String?
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = withUnsafeMutablePointer(to: &value) { ptr in
+            AudioObjectGetPropertyData(device, &address, 0, nil, &size, ptr)
+        }
+        guard status == noErr else { return nil }
+        return value?.takeRetainedValue() as String?
     }
 
     private static func inputChannelCount(of device: AudioDeviceID) -> Int {

@@ -61,4 +61,27 @@ final class ImageStitcherTests: XCTestCase {
         XCTAssertEqual(stacked?.width, 8)
         XCTAssertEqual(stacked?.height, 60)
     }
+
+    func testUniformBottomWithNoiseDoesNotFalseMatchSingleRow() {
+        // Simulates page bottom: 200 rows where the last 20 rows and the top row
+        // share the same uniform margin luminance, and a tiny cursor blink changes
+        // row 10 slightly (making d=0 have a small non-zero MSE while d=199 would
+        // have MSE=0 without the minimum-overlap guard).
+        var base = (0..<180).map { Double($0) } + Array(repeating: 240.0, count: 20)
+        base[0] = 240.0
+        var next = base
+        next[10] += 5.0
+        let distance = ImageStitcher.scrollDistance(base: base, next: next, maxStep: 200)
+        XCTAssertEqual(distance, 0, "must not false-match a tiny overlap at the bottom")
+    }
+
+    func testExactSearchRecoversStepOnHighFrequencyLargeViewport() {
+        let source = (0..<700).map { Double(($0 * 37) % 251) }
+        let height = 300
+        let step = 137
+        let base = Array(source[0..<height])
+        let next = Array(source[step..<(step + height)])
+        let distance = ImageStitcher.scrollDistance(base: base, next: next, maxStep: height)
+        XCTAssertEqual(distance, step)
+    }
 }

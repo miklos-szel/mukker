@@ -79,12 +79,14 @@ enum HTMLSanitizer {
             if attrName == "style" {
                 guard attr.range(at: 2).location != NSNotFound else { continue }
                 let raw = attrsNS.substring(with: attr.range(at: 2))
-                let value = unquote(raw)
-                // Attribute values are entity-decoded and CSS-unescaped by the
-                // parser, so `u&#114;l(` or `u\72 l(` would slip past a textual
-                // check — drop such a style outright instead of decoding it.
-                if value.contains("&") || value.contains("\\") { continue }
-                let clean = sanitizeCSS(value).replacingOccurrences(of: "\"", with: "'")
+                let value = decodeHTMLEntities(unquote(raw))
+                // If an unknown entity still survived decoding, drop the style
+                // outright rather than risk letting an obfuscated `url(` past.
+                if value.contains("&") { continue }
+                let clean = sanitizeCSS(value)
+                    .replacingOccurrences(of: "\"", with: "'")
+                    .replacingOccurrences(of: "<", with: "")
+                    .replacingOccurrences(of: ">", with: "")
                 kept.append("style=\"\(clean)\"")
                 continue
             }
@@ -99,6 +101,38 @@ enum HTMLSanitizer {
         guard value.count >= 2, let first = value.first, first == "\"" || first == "'",
               value.last == first else { return value }
         return String(value.dropFirst().dropLast())
+    }
+
+    /// Decodes common named and numeric HTML entities inside attribute values
+    /// (e.g. `&quot;` around font names, `&#114;` / `&#x72;`) before CSS
+    /// sanitization runs, so browser-copied styles keep their formatting while
+    /// entity-obfuscated `url(...)` / `@import` are still caught.
+    private static func decodeHTMLEntities(_ value: String) -> String {
+        guard value.contains("&") else { return value }
+        return transform(htmlEntity, in: value) { match, ns in
+            if match.range(at: 1).location != NSNotFound,
+               let code = UInt32(ns.substring(with: match.range(at: 1)), radix: 16),
+               let scalar = Unicode.Scalar(code), code != 0 {
+                return String(Character(scalar))
+            }
+            if match.range(at: 2).location != NSNotFound,
+               let code = UInt32(ns.substring(with: match.range(at: 2)), radix: 10),
+               let scalar = Unicode.Scalar(code), code != 0 {
+                return String(Character(scalar))
+            }
+            if match.range(at: 3).location != NSNotFound {
+                switch ns.substring(with: match.range(at: 3)).lowercased() {
+                case "quot": return "\""
+                case "apos": return "'"
+                case "amp": return "&"
+                case "lt": return "<"
+                case "gt": return ">"
+                case "nbsp": return " "
+                default: break
+                }
+            }
+            return ns.substring(with: match.range)
+        }
     }
 
     // MARK: - CSS
@@ -152,6 +186,7 @@ enum HTMLSanitizer {
     private static let tags = regex(#"<(/?)([a-z][a-z0-9:_-]*)("# + attrChars + #")>"#)
     private static let unparsedTagStart = regex(#"<(?=/?[a-z])"#)
     private static let attribute = regex(#"([^\s"'>/=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?"#)
+    private static let htmlEntity = regex(#"&(?:#x([0-9a-f]+)|#([0-9]+)|([a-z]+));?"#)
 
     private static let cssEscape = regex(#"\\(?:([0-9a-f]{1,6})\s?|(.)|$)"#)
     private static let cssComments = regex(#"/\*[\s\S]*?(?:\*/|$)"#)

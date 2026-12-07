@@ -138,9 +138,7 @@ final class ClipboardRepository {
                 return row[ClipItem.Columns.id.name]
             }
             guard !ids.isEmpty else { return [] }
-            let victims = try ClipItem.fetchAll(db, keys: ids)
-            try ClipItem.deleteAll(db, keys: ids)
-            return victims
+            return try Self.fetchAndDelete(ids: ids, in: db)
         }
         removeSidecarFiles(of: removed)
         return removed
@@ -174,7 +172,7 @@ final class ClipboardRepository {
     func clearAll() throws -> [ClipItem] {
         let victims: [ClipItem] = try dbQueue.write { db in
             let items = try ClipItem.filter(ClipItem.Columns.pinned == false).fetchAll(db)
-            try ClipItem.deleteAll(db, keys: items.compactMap { $0.id })
+            try Self.deleteInChunks(ids: items.compactMap(\.id), in: db)
             return items
         }
         removeSidecarFiles(of: victims)
@@ -203,11 +201,31 @@ final class ClipboardRepository {
                 .order(sql: "COALESCE(lastUsedAt, createdAt) ASC")
                 .limit(excess)
                 .fetchAll(db)
-            try ClipItem.deleteAll(db, keys: victims.compactMap { $0.id })
+            try Self.deleteInChunks(ids: victims.compactMap(\.id), in: db)
             return victims
         }
         removeSidecarFiles(of: victims)
         return victims
+    }
+
+    private static let idChunkSize = 500
+
+    private static func fetchAndDelete(ids: [Int64], in db: Database) throws -> [ClipItem] {
+        var victims: [ClipItem] = []
+        victims.reserveCapacity(ids.count)
+        for start in stride(from: 0, to: ids.count, by: idChunkSize) {
+            let chunk = Array(ids[start..<min(start + idChunkSize, ids.count)])
+            victims.append(contentsOf: try ClipItem.fetchAll(db, keys: chunk))
+            try ClipItem.deleteAll(db, keys: chunk)
+        }
+        return victims
+    }
+
+    private static func deleteInChunks(ids: [Int64], in db: Database) throws {
+        for start in stride(from: 0, to: ids.count, by: idChunkSize) {
+            let chunk = Array(ids[start..<min(start + idChunkSize, ids.count)])
+            try ClipItem.deleteAll(db, keys: chunk)
+        }
     }
 
     /// Best-effort removal of the on-disk files (image PNG / RTF) owned by

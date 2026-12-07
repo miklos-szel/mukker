@@ -16,6 +16,10 @@ final class AppDatabase {
     init(url: URL) throws {
         var config = Configuration()
         config.label = "AppDatabase"
+        config.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA journal_mode = WAL")
+            try db.execute(sql: "PRAGMA busy_timeout = 5000")
+        }
         self.dbQueue = try DatabaseQueue(path: url.path, configuration: config)
         try migrator.migrate(dbQueue)
     }

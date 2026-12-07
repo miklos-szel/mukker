@@ -10,6 +10,7 @@ struct MukkerImporter {
     enum ImportError: LocalizedError {
         case unsupportedFormat(String)
         case fileTooLarge(maxBytes: Int)
+        case emptyImport
 
         var errorDescription: String? {
             switch self {
@@ -18,6 +19,8 @@ struct MukkerImporter {
             case .fileTooLarge(let maxBytes):
                 let size = ByteCountFormatter.string(fromByteCount: Int64(maxBytes), countStyle: .file)
                 return "The snippet file is too large to import (more than \(size))."
+            case .emptyImport:
+                return "The snippet file contains no collections."
             }
         }
     }
@@ -49,15 +52,25 @@ struct MukkerImporter {
         guard MukkerExport.acceptedFormats.contains(payload.format) else {
             throw ImportError.unsupportedFormat(payload.format)
         }
+        guard !payload.collections.isEmpty else {
+            throw ImportError.emptyImport
+        }
 
         var imported: [SnippetCollection] = []
         var count = 0
         for col in payload.collections {
-            let snippets = col.snippets.map {
-                (name: $0.name, keyword: $0.keyword, content: $0.content, uid: $0.uid)
+            let colName = SnippetNaming.normalized(col.name, fallback: "Imported")
+            let snippets = col.snippets.map { snip -> (name: String, keyword: String?, content: String, uid: String?) in
+                let name = SnippetNaming.normalized(snip.name, fallback: SnippetNaming.defaultName(from: snip.content))
+                let kw = snip.keyword?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let uid = snip.uid?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (name: name,
+                        keyword: (kw?.isEmpty == false) ? kw : nil,
+                        content: snip.content,
+                        uid: (uid?.isEmpty == false) ? uid : nil)
             }
             let c = try repository.importCollection(
-                name: col.name,
+                name: colName,
                 keywordPrefix: col.keywordPrefix,
                 keywordSuffix: col.keywordSuffix,
                 snippets: snippets

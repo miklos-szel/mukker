@@ -10,15 +10,27 @@ struct TranslationView: View {
     let onClose: () -> Void
 
     var body: some View {
+        let inset = settings.borderEnabled ? max(0, settings.borderWidth) : 0
         VStack(alignment: .leading, spacing: 0) {
             header
-            Divider().background(PopupTheme.divider)
+            Rectangle().fill(PopupTheme.divider).frame(height: 1)
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .padding(14)
-            Divider().background(PopupTheme.divider)
+            if service.isDraftEdited {
+                HStack(spacing: 6) {
+                    Image(systemName: "pencil")
+                    Text("Edited — Esc keeps it open; ⌘↩ translates, ⌘W closes")
+                }
+                .font(.caption)
+                .foregroundStyle(PopupTheme.tertiaryText)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+            }
+            Rectangle().fill(PopupTheme.divider).frame(height: 1)
             footer
         }
+        .padding(inset)
         // Fills whatever size the panel has — set in Settings or by dragging
         // its edges; the controller keeps the two in step.
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -94,7 +106,7 @@ struct TranslationView: View {
                 sourceEditor
                 ScrollView {
                     Text(translation)
-                        .font(.body)
+                        .font(.system(size: settings.fontSize))
                         .foregroundStyle(PopupTheme.primaryText)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -122,7 +134,7 @@ struct TranslationView: View {
     /// the translation keeps most of the room at any configured size.
     private var sourceEditor: some View {
         TextEditor(text: $service.draft)
-            .font(.callout)
+            .font(.system(size: max(TranslationSettings.fontSizeRange.lowerBound, settings.fontSize - 1)))
             .foregroundStyle(service.isDraftEdited ? PopupTheme.primaryText : PopupTheme.secondaryText)
             .scrollContentBackground(.hidden)
             .frame(height: max(56, (settings.panelHeight * 0.3).rounded()))
@@ -157,11 +169,6 @@ struct TranslationView: View {
                 }
             }
             Spacer()
-            if service.isDraftEdited {
-                Text("Edited — Esc keeps it open")
-                    .font(.caption)
-                    .foregroundStyle(PopupTheme.tertiaryText)
-            }
             // No `.cancelAction`: Esc goes through the panel, which keeps
             // edited text on screen.
             Button("Close", action: onClose)

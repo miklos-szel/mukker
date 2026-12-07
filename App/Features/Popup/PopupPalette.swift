@@ -13,7 +13,9 @@ enum PopupPalette {
     }
 
     static var panel: Color { custom ?? PopupTheme.panelBackground }
-    static var list: Color { custom ?? PopupTheme.listBackground }
-    static var preview: Color { custom ?? PopupTheme.previewBackground }
-    static var search: Color { custom ?? PopupTheme.searchBackground }
+    /// When a custom background is active, `PopupRootView` paints it once so a
+    /// translucent custom color isn't double-composited inside child regions.
+    static var list: Color { custom != nil ? .clear : PopupTheme.listBackground }
+    static var preview: Color { custom != nil ? .clear : PopupTheme.previewBackground }
+    static var search: Color { custom != nil ? .clear : PopupTheme.searchBackground }
 }

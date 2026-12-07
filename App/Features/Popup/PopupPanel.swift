@@ -54,12 +54,17 @@ final class PopupPanel: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.modifierFlags.contains(.command) else {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if flags == [.command, .shift] {
+            if key == "v" { onCommandShiftV?(); return true }
+            if key == "z", let editor = activeFieldEditor {
+                editor.undoManager?.redo()
+                return true
+            }
             return super.performKeyEquivalent(with: event)
         }
-        let key = event.charactersIgnoringModifiers?.lowercased()
-        if event.modifierFlags.contains(.shift) {
-            if key == "v" { onCommandShiftV?(); return true }
+        guard flags == .command else {
             return super.performKeyEquivalent(with: event)
         }
         switch key {
@@ -75,10 +80,6 @@ final class PopupPanel: NSPanel {
             }
             onCommandC?()
             return true
-        // The app has no Edit menu (LSUIElement, no main menu — only the
-        // `NSStatusItem` menu `MenuBarController` owns), so the
-        // standard editing key equivalents never resolve — route them to the
-        // search field's editor ourselves.
         case "v":
             if let editor = activeFieldEditor { editor.paste(nil); return true }
             return super.performKeyEquivalent(with: event)
@@ -87,6 +88,9 @@ final class PopupPanel: NSPanel {
             return super.performKeyEquivalent(with: event)
         case "x":
             if let editor = activeFieldEditor { editor.cut(nil); return true }
+            return super.performKeyEquivalent(with: event)
+        case "z":
+            if let editor = activeFieldEditor { editor.undoManager?.undo(); return true }
             return super.performKeyEquivalent(with: event)
         default:
             return super.performKeyEquivalent(with: event)

@@ -11,7 +11,7 @@ final class CaptureCoordinator {
     var onCapture: ((CGImage, CGFloat) -> Void)?
 
     private let overlay = SelectionOverlayController()
-    private var isCapturing = false
+    private(set) var isCapturing = false
 
     /// Drag-to-select an area on the display under the cursor.
     func captureArea() {
@@ -24,7 +24,7 @@ final class CaptureCoordinator {
     }
 
     private func beginCapture(area: Bool) {
-        guard !isCapturing else { return }
+        guard !isCapturing, !ScrollingCaptureService.shared.isCapturing else { return }
         guard ensurePermission() else { return }
         isCapturing = true
 

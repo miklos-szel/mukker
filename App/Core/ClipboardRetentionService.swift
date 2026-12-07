@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -8,13 +9,15 @@ final class ClipboardRetentionService {
 
     private let repository: ClipboardRepository
     private var timer: Timer?
-    private var cancellable: AnyCancellable?
+    private var cancellables: Set<AnyCancellable> = []
 
     init(repository: ClipboardRepository = ClipboardRepository()) {
         self.repository = repository
     }
 
     func start() {
+        timer?.invalidate()
+        cancellables.removeAll()
         sweepNow()
         let timer = Timer(timeInterval: 3600, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.sweepNow() }
@@ -22,13 +25,20 @@ final class ClipboardRetentionService {
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
 
+        // Run-loop timers pause during sleep, so sweep immediately on wake.
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.sweepNow() }
+            .store(in: &cancellables)
+
         // Re-sweep when a retention-relevant setting changes — not on every
         // settings write (dragging the popup-size slider used to sweep too).
         // `objectWillChange` fires before the write, so the snapshot is taken
         // after delivery on the run loop, when the new value is readable.
         let settings = ClipboardSettings.shared
         var last = RetentionSnapshot(settings)
-        cancellable = settings.objectWillChange
+        settings.objectWillChange
             .receive(on: RunLoop.main)
             .compactMap { _ -> Void? in
                 // Delivered on the main run loop.
@@ -39,6 +49,7 @@ final class ClipboardRetentionService {
             }
             .debounce(for: .seconds(1), scheduler: RunLoop.main)
             .sink { [weak self] in self?.sweepNow() }
+            .store(in: &cancellables)
     }
 
     /// The settings a sweep depends on (plus the per-kind keep toggles).

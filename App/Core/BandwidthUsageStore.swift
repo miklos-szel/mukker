@@ -59,9 +59,12 @@ final class BandwidthUsageStore {
         guard !deltas.isEmpty else { return }
         let key = Self.dayKey(date, calendar: calendar)
         var day = days[key] ?? [:]
+        var added = false
         for (name, delta) in deltas where delta.total > 0 {
             day[name, default: .zero] = day[name, default: .zero] + delta
+            added = true
         }
+        guard added else { return }
         days[key] = day
         isDirty = true
     }

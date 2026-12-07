@@ -54,6 +54,12 @@ final class PopupViewModel: ObservableObject {
     /// selection change (a clip over the cache's inline threshold costs a DB
     /// read) rather than on every render of the preview pane.
     @Published private(set) var selectedPreview: ClipTextPreview?
+    /// Resolved file paths for a selected `.file` clip (fetched from DB when
+    /// stripped from the cache for huge Finder multi-file copies).
+    @Published private(set) var selectedFilePaths: [String] = []
+    /// Cached highlighted `AttributedString` for the selected text clip + query,
+    /// so `PreviewPane.body` doesn't re-scan megabytes of text on every redraw.
+    private var highlightCache: (clipId: Int64?, query: String, attributed: AttributedString)?
 
     /// Whether the popup is on screen. While false, cache changes don't rebuild
     /// the results — `reset()` does that on the next show. Defaults to true so a
@@ -209,16 +215,43 @@ final class PopupViewModel: ObservableObject {
 
     // MARK: Preview
 
-    /// Resolves `selectedPreview` for the current selection. Cheap when the
-    /// selected clip hasn't changed since the last call.
+    /// Resolves `selectedPreview` / `selectedFilePaths` for the current selection.
+    /// Cheap when the selected clip hasn't changed since the last call.
     private func updateSelectedPreview() {
-        guard case .clip(let item)? = selectedResult, item.kind == .text else {
+        guard case .clip(let item)? = selectedResult else {
             if selectedPreview != nil { selectedPreview = nil }
+            if !selectedFilePaths.isEmpty { selectedFilePaths = [] }
+            highlightCache = nil
             return
         }
-        if let current = selectedPreview, current.item == item { return }
-        let text = item.textContent ?? clipboardCache.fullText(for: item) ?? (item.previewText ?? "")
-        selectedPreview = ClipTextPreview(item: item, text: text)
+        switch item.kind {
+        case .text:
+            if !selectedFilePaths.isEmpty { selectedFilePaths = [] }
+            if let current = selectedPreview, current.item == item { return }
+            let text = item.textContent ?? clipboardCache.fullText(for: item) ?? (item.previewText ?? "")
+            selectedPreview = ClipTextPreview(item: item, text: text)
+            highlightCache = nil
+        case .file:
+            if selectedPreview != nil { selectedPreview = nil }
+            highlightCache = nil
+            let joined = item.textContent ?? clipboardCache.fullText(for: item) ?? ""
+            selectedFilePaths = joined.split(separator: "\n").map(String.init)
+        case .image:
+            if selectedPreview != nil { selectedPreview = nil }
+            if !selectedFilePaths.isEmpty { selectedFilePaths = [] }
+            highlightCache = nil
+        }
+    }
+
+    /// Cached highlighted preview text for `item` and the current `query`,
+    /// bounded so single-character queries on large clips stay instant.
+    func highlightedText(for item: ClipItem, text: String) -> AttributedString {
+        if let cached = highlightCache, cached.clipId == item.id, cached.query == query {
+            return cached.attributed
+        }
+        let attr = PreviewPane.highlighted(text, query: query, maxMatches: 500)
+        highlightCache = (item.id, query, attr)
+        return attr
     }
 
     // MARK: Navigation
@@ -326,9 +359,9 @@ final class PopupViewModel: ObservableObject {
     }
 
     /// The item with its full text restored when the cache stripped it (text
-    /// items over the inline threshold); other items pass through unchanged.
+    /// or file-list items over the inline threshold); other items pass through.
     private func resolvedForPaste(_ item: ClipItem) -> ClipItem {
-        guard item.kind == .text, item.textContent == nil else { return item }
+        guard (item.kind == .text || item.kind == .file), item.textContent == nil else { return item }
         var copy = item
         copy.textContent = clipboardCache.fullText(for: item) ?? ""
         return copy
@@ -391,13 +424,11 @@ final class PopupViewModel: ObservableObject {
             Paster.shared.pasteText(snip.content, autoPaste: autoPaste)
             onRequestClose?()
         case .clip(let item):
-            if item.kind == .text {
-                let text = fullText(of: item) ?? item.previewText ?? ""
-                Paster.shared.pasteText(text, autoPaste: autoPaste)
-            } else {
-                // Plain paste is meaningless for images/files — fall back to normal.
-                Paster.shared.paste(item, autoPaste: autoPaste)
-            }
+            // Route through `Paster.paste(..., plainText: true)` so plain-text
+            // pasting still calls `suppressNextChange()` and honors `moveToTopOnUse`.
+            Paster.shared.paste(resolvedForPaste(item),
+                                autoPaste: autoPaste,
+                                plainText: item.kind == .text)
             onRequestClose?()
         }
     }
@@ -428,6 +459,7 @@ struct ClipTextPreview: Equatable {
     /// detects a changed item).
     let item: ClipItem
     let text: String
+    let hasRTFFile: Bool
     let words: Int
     let characters: Int
     let bytes: Int
@@ -435,6 +467,7 @@ struct ClipTextPreview: Equatable {
     init(item: ClipItem, text: String) {
         self.item = item
         self.text = text
+        self.hasRTFFile = item.richTextPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
         words = text.split { $0.isWhitespace || $0.isNewline }.count
         characters = text.count
         bytes = text.utf8.count

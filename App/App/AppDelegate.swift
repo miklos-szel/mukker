@@ -9,11 +9,14 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var snippetsWindow: NSWindow?
     private var settingsWindow: NSWindow?
+    private let settingsNavigation = SettingsNavigationModel()
+    private var settingsCloseObserver: NSObjectProtocol?
     /// The menu bar item. Retained here for the life of the app — dropping it
     /// removes the item from the menu bar.
     private(set) var menuBar: MenuBarController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installMainMenu()
         // Ensure DB is created early, then pre-warm the caches so the popup opens
         // instantly (zero DB hits per popup after launch).
         _ = AppDatabase.shared
@@ -321,26 +324,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Main Menu (LSUIElement)
+
+    /// Installs a minimal standard Edit + Window main menu. Invisible because
+    /// `LSUIElement = true`, yet required for ⌘C/⌘V/⌘X/⌘A/⌘Z/⌘⇧Z/⌘W to route
+    /// through the responder chain in Settings, Snippets Manager, and alerts.
+    private func installMainMenu() {
+        let main = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit \(Branding.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        main.addItem(editItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowItem.submenu = windowMenu
+        main.addItem(windowItem)
+
+        NSApp.mainMenu = main
+    }
+
     // MARK: - Settings
 
     func openSettings(tab: SettingsTab? = nil) {
+        if let tab { settingsNavigation.selection = tab }
         if let w = settingsWindow {
-            // A specific tab was asked for (e.g. "Dictation Settings…"): swap in a
-            // fresh root on that tab — the old view's @State selection would
-            // otherwise win.
-            if let tab, let host = w.contentViewController as? NSHostingController<SettingsView> {
-                host.rootView = SettingsView(selection: tab)
-            }
             NSApp.activate(ignoringOtherApps: true)
             w.makeKeyAndOrderFront(nil)
             return
         }
-        let host = NSHostingController(rootView: SettingsView(selection: tab ?? .clipboard))
-        let window = NSWindow(contentViewController: host)
+        let host = NSHostingController(rootView: SettingsView(navigation: settingsNavigation))
+        let window = EscClosableWindow(contentViewController: host)
         window.title = "\(Branding.name) Settings"
+        window.setContentSize(NSSize(width: 780, height: 620))
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         window.isReleasedWhenClosed = false
         window.center()
+        // Drop the window on close so SwiftUI tears down panes cleanly
+        // (stopping live mic tests and `.task` polling loops immediately).
+        if let old = settingsCloseObserver { NotificationCenter.default.removeObserver(old) }
+        settingsCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.settingsWindow = nil
+                if let observer = self.settingsCloseObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    self.settingsCloseObserver = nil
+                }
+            }
+        }
         settingsWindow = window
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)

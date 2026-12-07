@@ -13,6 +13,9 @@ final class EditorViewModel: ObservableObject {
     /// forcing a full-resolution resample per frame.
     @Published private(set) var baseNSImage: NSImage
     @Published var zoom: CGFloat = 1.0
+    /// Visual-only pan offset for the hand tool (never exported). Lives on the
+    /// view model so `fitAndCenter()` and `applyCrop()` reset it cleanly.
+    @Published var viewPan: CGSize = .zero
 
     /// Most recent canvas viewport size in points, kept in sync by the view so the
     /// toolbar's fit/center action can recompute the fitting zoom.
@@ -64,15 +67,28 @@ final class EditorViewModel: ObservableObject {
     /// The annotation being drawn during a drag; committed to `annotations` on release.
     @Published var draft: Annotation?
     /// The text annotation currently open for inline editing, if any. Opening a
-    /// session snapshots state; closing it records one undo step for the edit.
+    /// session snapshots state; closing it records one undo step for the edit
+    /// and discards empty text boxes.
     @Published var editingTextID: Annotation.ID? {
         didSet {
             guard !isApplyingHistory else { return }
             if oldValue == nil, editingTextID != nil {
-                textEditBefore = snapshotState()
-            } else if oldValue != nil, editingTextID == nil, let before = textEditBefore {
-                if before != snapshotState() { pushUndoState(before) }
-                textEditBefore = nil
+                // `commitDraft` pre-seeds `textEditBefore` before appending a new
+                // text annotation so creation + initial typing undo in one step.
+                if textEditBefore == nil {
+                    textEditBefore = snapshotState()
+                }
+            } else if let endedID = oldValue, editingTextID == nil {
+                if let idx = annotations.firstIndex(where: { $0.id == endedID }),
+                   annotations[idx].kind == .text,
+                   annotations[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    annotations.remove(at: idx)
+                    if selectedID == endedID { selectedID = nil }
+                }
+                if let before = textEditBefore {
+                    if before != snapshotState() { pushUndoState(before) }
+                    textEditBefore = nil
+                }
             }
         }
     }
@@ -99,6 +115,8 @@ final class EditorViewModel: ObservableObject {
     private var isApplyingHistory = false
     /// State captured when a text-editing session opened.
     private var textEditBefore: EditorState?
+    /// State captured when a toolbar slider drag began.
+    private var sliderEditBefore: EditorState?
 
     init(image: CGImage, sourceScale: CGFloat = 2.0, canvasPadding: CGFloat? = nil) {
         self.baseImage = image
@@ -198,6 +216,7 @@ final class EditorViewModel: ObservableObject {
     /// Re-fits the capture to the current viewport and resumes auto-fitting on resize.
     func fitAndCenter() {
         hasUserZoomed = false
+        viewPan = .zero
         zoom = fitZoom(in: viewportSize)
     }
 
@@ -314,10 +333,17 @@ final class EditorViewModel: ObservableObject {
                             width: 160, height: a.style.fontSize * 1.4)
         }
         if a.kind == .counter { nextCounterNumber += 1 }
-        recordUndo()
-        annotations.append(a)
-        selectedID = a.id
-        if a.kind == .text { editingTextID = a.id }
+        if a.kind == .text {
+            // Capture pre-creation state so adding + typing collapse into one undo step.
+            textEditBefore = snapshotState()
+            annotations.append(a)
+            selectedID = a.id
+            editingTextID = a.id
+        } else {
+            recordUndo()
+            annotations.append(a)
+            selectedID = a.id
+        }
     }
 
     private static func counterRect(at p: CGPoint, diameter: CGFloat = 30) -> CGRect {
@@ -446,7 +472,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     /// The handle of `a` whose position is within `tolerance` of `p`, if any.
-    private func handleHit(at p: CGPoint, of a: Annotation, tolerance: CGFloat = 9) -> Handle? {
+    func handleHit(at p: CGPoint, of a: Annotation, tolerance: CGFloat = 9) -> Handle? {
         let t = tolerance / max(zoom, 0.0001)
         return handlePositions(of: a).first {
             abs(p.x - $0.value.x) <= t && abs(p.y - $0.value.y) <= t
@@ -543,6 +569,7 @@ final class EditorViewModel: ObservableObject {
         let delta = CGSize(width: -rect.minX, height: -rect.minY)
         for i in annotations.indices { annotations[i].translate(by: delta) }
         imageOrigin = .zero
+        viewPan = .zero
         activeTool = .select
         selectedID = nil
         Log.editor.info("cropped to \(cropped.width)×\(cropped.height)px")
@@ -627,6 +654,7 @@ final class EditorViewModel: ObservableObject {
         selectedID = nil
         cropRect = nil
         textEditBefore = nil
+        sliderEditBefore = nil
         imageMoveSnapshot = nil
         imageMoveBefore = nil
     }
@@ -638,7 +666,9 @@ final class EditorViewModel: ObservableObject {
     /// touches only its own field — assigning the whole style would stomp the
     /// selection's other properties with stale toolbar values.
     func setColor(_ color: Color) {
-        if selectedID != nil { recordUndo() }
+        let selectedColor = selectedID.flatMap { id in annotations.first { $0.id == id }?.style.color }
+        guard style.color != color || (selectedColor != nil && selectedColor != color) else { return }
+        if selectedID != nil && editingTextID == nil { recordUndo() }
         style.color = color
         applyToSelection { $0.color = color }
     }
@@ -654,16 +684,24 @@ final class EditorViewModel: ObservableObject {
         if let id = selectedID { syncTextRect(id) }
     }
 
-    /// Records one undo step when a style-slider drag starts on a selection —
-    /// the continuous `setLineWidth`/`setFontSize` calls don't record, so a
-    /// whole drag undoes in a single step instead of dozens (or none).
+    /// Captures the pre-drag snapshot when a style-slider drag starts and commits
+    /// one undo step on release only if the annotation actually changed.
     func styleSliderEditingChanged(_ began: Bool) {
-        if began, selectedID != nil { recordUndo() }
+        guard selectedID != nil && editingTextID == nil else {
+            sliderEditBefore = nil
+            return
+        }
+        if began {
+            sliderEditBefore = snapshotState()
+        } else if let before = sliderEditBefore {
+            if before != snapshotState() { pushUndoState(before) }
+            sliderEditBefore = nil
+        }
     }
 
     /// Flips the text-background pill on/off for new text and the current selection.
     func toggleTextBackground() {
-        if selectedID != nil { recordUndo() }
+        if selectedID != nil && editingTextID == nil { recordUndo() }
         style.textBackground.toggle()
         let value = style.textBackground
         applyToSelection { $0.textBackground = value }

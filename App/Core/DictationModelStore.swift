@@ -24,6 +24,10 @@ final class DictationModelStore: ObservableObject {
 
     private var tasks: [String: URLSessionDownloadTask] = [:]
     private var observations: [String: NSKeyValueObservation] = [:]
+    /// Per-model monotonic generation token so a cancel/delete during
+    /// background SHA-256 verification can never resurrect a deleted model or
+    /// collide with a restarted download.
+    private var generations: [String: Int] = [:]
     private let session = URLSession(configuration: .default)
 
     nonisolated static func url(for file: DictationModelFile) -> URL {
@@ -56,12 +60,15 @@ final class DictationModelStore: ObservableObject {
         let missing = DictationCatalog.files(for: model).filter { !Self.isPresent($0) }
         guard !missing.isEmpty else { return }
         let total = missing.reduce(0) { $0 + $1.byteSize }
+        let gen = (generations[model.id] ?? 0) + 1
+        generations[model.id] = gen
         Log.dictation.info("downloading \(model.id, privacy: .public): \(missing.count) file(s), \(total) bytes")
         phases[model.id] = .downloading(0)
-        fetch(missing, for: model, done: 0, total: total)
+        fetch(missing, for: model, generation: gen, done: 0, total: total)
     }
 
     func cancel(_ model: DictationModel) {
+        generations[model.id] = (generations[model.id] ?? 0) + 1
         tasks[model.id]?.cancel()
         tasks[model.id] = nil
         observations[model.id] = nil
@@ -83,8 +90,18 @@ final class DictationModelStore: ObservableObject {
         Log.dictation.info("deleted \(model.id, privacy: .public)")
     }
 
-    private func fetch(_ files: [DictationModelFile], for model: DictationModel, done: Int64, total: Int64) {
-        guard let file = files.first else {
+    private func fetch(_ files: [DictationModelFile], for model: DictationModel,
+                       generation: Int, done: Int64, total: Int64) {
+        guard generations[model.id] == generation else { return }
+        var remaining = files
+        var currentDone = done
+        // Skip any file (such as the shared language detector) that another
+        // concurrent download already installed.
+        while let head = remaining.first, Self.isPresent(head) {
+            currentDone += head.byteSize
+            remaining.removeFirst()
+        }
+        guard let file = remaining.first else {
             tasks[model.id] = nil
             observations[model.id] = nil
             phases[model.id] = nil
@@ -92,12 +109,15 @@ final class DictationModelStore: ObservableObject {
             Log.dictation.info("\(model.id, privacy: .public) ready")
             return
         }
+        let attemptID = UUID().uuidString
+        let nextRemaining = Array(remaining.dropFirst())
+        let doneAfter = currentDone + file.byteSize
         let task = session.downloadTask(with: file.downloadURL) { [weak self] temp, response, error in
             // The temporary file is deleted when this handler returns, so move
-            // it aside synchronously before hopping anywhere.
+            // it aside synchronously to a unique per-attempt path before hopping.
             var staged: URL?
             if let temp, error == nil {
-                let target = AppPaths.modelsDirectory.appendingPathComponent(file.fileName + ".partial")
+                let target = AppPaths.modelsDirectory.appendingPathComponent("\(file.fileName).\(attemptID).partial")
                 try? FileManager.default.removeItem(at: target)
                 if (try? FileManager.default.moveItem(at: temp, to: target)) != nil { staged = target }
             }
@@ -111,17 +131,25 @@ final class DictationModelStore: ObservableObject {
             }()
             RunLoop.main.perform(inModes: [.common]) {
                 MainActor.assumeIsolated {
-                    self?.finished(file, staged: staged, failure: failure, remaining: Array(files.dropFirst()),
-                                   for: model, done: done + file.byteSize, total: total)
+                    self?.finished(file, staged: staged, failure: failure, remaining: nextRemaining,
+                                   for: model, generation: generation, done: doneAfter, total: total)
                 }
             }
         }
+        // Throttle progress updates (≥0.5% or ≥100 ms) so KVO doesn't flood SwiftUI.
+        var lastFraction = -1.0
+        var lastUpdate = 0.0
         observations[model.id] = task.progress.observe(\.fractionCompleted) { [weak self] progress, _ in
-            let fraction = (Double(done) + progress.fractionCompleted * Double(file.byteSize)) / Double(max(total, 1))
+            let fraction = min((Double(currentDone) + progress.fractionCompleted * Double(file.byteSize)) / Double(max(total, 1)), 1)
+            let now = ProcessInfo.processInfo.systemUptime
+            guard fraction == 1 || abs(fraction - lastFraction) >= 0.005 || (now - lastUpdate) >= 0.1 else { return }
+            lastFraction = fraction
+            lastUpdate = now
             RunLoop.main.perform(inModes: [.common]) {
                 MainActor.assumeIsolated {
-                    guard let self, case .downloading = self.phases[model.id] else { return }
-                    self.phases[model.id] = .downloading(min(fraction, 1))
+                    guard let self, self.generations[model.id] == generation,
+                          case .downloading = self.phases[model.id] else { return }
+                    self.phases[model.id] = .downloading(fraction)
                 }
             }
         }
@@ -130,9 +158,10 @@ final class DictationModelStore: ObservableObject {
     }
 
     private func finished(_ file: DictationModelFile, staged: URL?, failure: String?,
-                          remaining: [DictationModelFile], for model: DictationModel, done: Int64, total: Int64) {
-        guard tasks[model.id] != nil else {
-            // Cancelled meanwhile.
+                          remaining: [DictationModelFile], for model: DictationModel,
+                          generation: Int, done: Int64, total: Int64) {
+        guard generations[model.id] == generation, tasks[model.id] != nil else {
+            // Cancelled or restarted meanwhile.
             if let staged { try? FileManager.default.removeItem(at: staged) }
             return
         }
@@ -149,32 +178,45 @@ final class DictationModelStore: ObservableObject {
         let expected = file.sha256
         DispatchQueue.global(qos: .utility).async {
             let actual = Self.sha256(of: staged)
-            var moveError: String?
-            if actual == expected {
-                let final = Self.url(for: file)
-                try? FileManager.default.removeItem(at: final)
-                do {
-                    try FileManager.default.moveItem(at: staged, to: final)
-                    try? FileManager.default.setAttributes([.posixPermissions: AppPaths.privateFilePermissions],
-                                                           ofItemAtPath: final.path)
-                } catch {
-                    moveError = error.localizedDescription
-                }
-            } else {
-                try? FileManager.default.removeItem(at: staged)
-            }
             RunLoop.main.perform(inModes: [.common]) {
                 MainActor.assumeIsolated {
-                    guard self.tasks[model.id] != nil else { return }
-                    if actual != expected || moveError != nil {
+                    guard self.generations[model.id] == generation, self.tasks[model.id] != nil else {
+                        try? FileManager.default.removeItem(at: staged)
+                        return
+                    }
+                    guard actual == expected else {
+                        try? FileManager.default.removeItem(at: staged)
                         self.tasks[model.id] = nil
                         self.observations[model.id] = nil
-                        self.phases[model.id] = .failed(moveError ?? "The downloaded file didn't match its checksum.")
+                        self.phases[model.id] = .failed("The downloaded file didn't match its checksum.")
                         Log.dictation.error("\(file.fileName, privacy: .public) failed verification")
                         return
                     }
+                    // Same-volume rename on main after verifying generation so a
+                    // concurrent cancel/delete can never race with installation.
+                    let final = Self.url(for: file)
+                    var moveError: String?
+                    if !FileManager.default.fileExists(atPath: final.path) {
+                        do {
+                            try FileManager.default.moveItem(at: staged, to: final)
+                            try? FileManager.default.setAttributes([.posixPermissions: AppPaths.privateFilePermissions],
+                                                                   ofItemAtPath: final.path)
+                        } catch {
+                            moveError = error.localizedDescription
+                            try? FileManager.default.removeItem(at: staged)
+                        }
+                    } else {
+                        try? FileManager.default.removeItem(at: staged)
+                    }
+                    if let moveError {
+                        self.tasks[model.id] = nil
+                        self.observations[model.id] = nil
+                        self.phases[model.id] = .failed(moveError)
+                        Log.dictation.error("\(file.fileName, privacy: .public) install failed: \(moveError, privacy: .public)")
+                        return
+                    }
                     self.phases[model.id] = .downloading(Double(done) / Double(max(total, 1)))
-                    self.fetch(remaining, for: model, done: done, total: total)
+                    self.fetch(remaining, for: model, generation: generation, done: done, total: total)
                 }
             }
         }

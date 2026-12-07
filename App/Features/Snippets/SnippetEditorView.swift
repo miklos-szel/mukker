@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct SnippetEditorView: View {
@@ -38,7 +39,7 @@ struct SnippetEditorView: View {
         .onAppear { loadFromSnippet() }
         // Autosave pending edits when the selection moves to another snippet
         // (deferred: onSave mutates view-model state) and when the editor leaves
-        // the screen (collection switch, window close).
+        // the screen, the window closes, or the app quits.
         .onChange(of: snippet.id) { _, _ in
             let draft = pendingDraft()
             if let draft {
@@ -46,8 +47,19 @@ struct SnippetEditorView: View {
             }
             loadFromSnippet()
         }
+        .onChange(of: snippet) { _, _ in
+            // Refresh if an external update (e.g. re-import) changed this snippet
+            // while the user had no unsaved local edits.
+            if !hasChanges { loadFromSnippet() }
+        }
         .onDisappear {
-            if let draft = pendingDraft() { onSave(draft) }
+            saveDraftIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+            saveDraftIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            saveDraftIfNeeded()
         }
     }
 
@@ -60,7 +72,8 @@ struct SnippetEditorView: View {
     /// is trimmed; an empty one keeps the saved name rather than storing "".
     private func pendingDraft() -> Snippet? {
         guard let original = loadedSnippet else { return nil }
-        let kw = keyword.isEmpty ? nil : keyword
+        let trimmedKW = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kw = trimmedKW.isEmpty ? nil : trimmedKW
         let draftName = SnippetNaming.validated(name) ?? original.name
         guard draftName != original.name || kw != original.keyword || content != original.content else {
             return nil
@@ -76,6 +89,7 @@ struct SnippetEditorView: View {
         guard let draft = pendingDraft() else { return }
         loadedSnippet = draft
         name = draft.name
+        keyword = draft.keyword ?? ""
         onSave(draft)
     }
 

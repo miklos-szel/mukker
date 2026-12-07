@@ -35,7 +35,7 @@ struct AboutPane: View {
 
     private var changelog: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 4) {
+            LazyVStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(Self.changelog.enumerated()), id: \.offset) { _, line in
                     ChangelogRow(line: line)
                 }
@@ -64,10 +64,10 @@ enum AppInfo {
 
 /// A single rendered changelog line, classified by its Markdown prefix.
 enum ChangelogLine {
-    case version(String)   // "## …"
-    case category(String)  // "### …"
-    case bullet(String)    // "- …"
-    case spacer            // blank line
+    case version(String)          // "## …"
+    case category(String)         // "### …"
+    case bullet(AttributedString) // "- …" (pre-parsed once at load)
+    case spacer                   // blank line
 }
 
 enum ChangelogParser {
@@ -79,19 +79,35 @@ enum ChangelogParser {
         else { return [] }
 
         var result: [ChangelogLine] = []
+        var pendingBullet: String?
+
+        func flushBullet() {
+            guard let body = pendingBullet else { return }
+            pendingBullet = nil
+            let parsed = (try? AttributedString(markdown: body)) ?? AttributedString(body)
+            result.append(.bullet(parsed))
+        }
+
         for raw in text.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.isEmpty {
+                flushBullet()
                 result.append(.spacer)
             } else if line.hasPrefix("## ") {
+                flushBullet()
                 result.append(.version(String(line.dropFirst(3))))
             } else if line.hasPrefix("### ") {
+                flushBullet()
                 result.append(.category(String(line.dropFirst(4))))
             } else if line.hasPrefix("- ") {
-                result.append(.bullet(String(line.dropFirst(2))))
+                flushBullet()
+                pendingBullet = String(line.dropFirst(2))
+            } else if let current = pendingBullet, !line.hasPrefix("#") {
+                pendingBullet = current + " " + line
             }
             // "# …" titles and intro prose are intentionally skipped.
         }
+        flushBullet()
         // Trim leading/trailing spacers for a tidy block.
         while case .spacer? = result.first { result.removeFirst() }
         while case .spacer? = result.last { result.removeLast() }
@@ -112,18 +128,13 @@ private struct ChangelogRow: View {
             Text(text)
                 .font(.subheadline).bold()
                 .foregroundStyle(.secondary)
-        case .bullet(let text):
+        case .bullet(let attributed):
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("•").foregroundStyle(.secondary)
-                Text(markdown(text)).font(.callout)
+                Text(attributed).font(.callout)
             }
         case .spacer:
             Color.clear.frame(height: 2)
         }
-    }
-
-    /// Renders inline Markdown (bold/links) within a single bullet line.
-    private func markdown(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text)) ?? AttributedString(text)
     }
 }

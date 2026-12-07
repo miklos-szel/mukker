@@ -98,4 +98,15 @@ final class ClipboardPrivacyTests: XCTestCase {
         let out = HTMLSanitizer.sanitize(#"<span style="color: red; font-weight: bold">x</span>"#)
         XCTAssertTrue(out.contains("color: red"), out)
     }
+
+    func testKeepsInlineStyleWithHTMLEntityQuotesAndStripsObfuscatedURL() {
+        let safe = HTMLSanitizer.sanitize(
+            #"<span style="font-family: &quot;SF Pro&quot;, sans-serif; color: red">x</span>"#
+        )
+        XCTAssertTrue(safe.contains("SF Pro"), safe)
+        XCTAssertTrue(safe.contains("color: red"), safe)
+
+        assertNoRemote(#"<span style="font-family: &quot;SF Pro&quot;; background: u&#114;l(https://evil.example/a.png)">x</span>"#)
+        assertNoRemote(#"<span style="background: &#92;75 rl(https://evil.example/a.png)">x</span>"#)
+    }
 }

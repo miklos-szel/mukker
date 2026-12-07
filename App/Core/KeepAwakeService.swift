@@ -145,7 +145,7 @@ final class KeepAwakeService: ObservableObject {
     private func startRefreshing() {
         refreshAssertion()
         let timer = Timer(timeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshAssertion() }
+            MainActor.assumeIsolated { self?.refreshAssertion() }
         }
         // `.common` so the assertion keeps refreshing while a menu is open.
         RunLoop.main.add(timer, forMode: .common)
@@ -156,8 +156,9 @@ final class KeepAwakeService: ObservableObject {
     /// real authority — see `reconcileAfterWake`, since this timer stands still
     /// while the Mac sleeps.
     private func scheduleExpiry(after interval: TimeInterval) {
+        expiryTimer?.invalidate()
         let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 Log.keepAwake.info("duration elapsed")
                 self?.deactivate()
             }
@@ -170,7 +171,7 @@ final class KeepAwakeService: ObservableObject {
     /// menu's status line) keeps up with the countdown without per-second churn.
     private func startMenuRefreshing() {
         let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.objectWillChange.send() }
+            MainActor.assumeIsolated { self?.objectWillChange.send() }
         }
         RunLoop.main.add(timer, forMode: .common)
         menuRefreshTimer = timer
@@ -232,7 +233,7 @@ final class KeepAwakeService: ObservableObject {
         // An explicit sleep should win over an assertion the user forgot about.
         center.publisher(for: NSWorkspace.willSleepNotification)
             .sink { [weak self] _ in
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     guard let self, self.settings.deactivateOnManualSleep else { return }
                     self.deactivate()
                 }
@@ -242,7 +243,7 @@ final class KeepAwakeService: ObservableObject {
         // Timers stood still while asleep — settle up against the wall clock.
         center.publisher(for: NSWorkspace.didWakeNotification)
             .sink { [weak self] _ in
-                Task { @MainActor in self?.reconcileAfterWake() }
+                MainActor.assumeIsolated { self?.reconcileAfterWake() }
             }
             .store(in: &cancellables)
 
@@ -250,7 +251,7 @@ final class KeepAwakeService: ObservableObject {
         // looking at keeps the *other* user's Mac awake too.
         center.publisher(for: NSWorkspace.sessionDidResignActiveNotification)
             .sink { [weak self] _ in
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     self?.isUserSessionActive = false
                     self?.releaseAssertion()
                 }
@@ -259,7 +260,7 @@ final class KeepAwakeService: ObservableObject {
 
         center.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification)
             .sink { [weak self] _ in
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     guard let self else { return }
                     self.isUserSessionActive = true
                     if self.isActive { self.refreshAssertion() }
@@ -268,11 +269,19 @@ final class KeepAwakeService: ObservableObject {
             .store(in: &cancellables)
     }
 
-    private func reconcileAfterWake() {
+    func reconcileAfterWake(now: Date = Date()) {
         guard isActive else { return }
-        if let deadline, deadline.timeIntervalSinceNow <= 0 {
-            Log.keepAwake.info("duration elapsed while asleep")
-            deactivate()
+        if let deadline {
+            let remaining = deadline.timeIntervalSince(now)
+            if remaining <= 0 {
+                Log.keepAwake.info("duration elapsed while asleep")
+                deactivate()
+            } else {
+                // `expiryTimer`'s uptime clock stood still while asleep — re-arm
+                // against the wall-clock deadline so we don't overshoot it.
+                scheduleExpiry(after: remaining)
+                refreshAssertion()
+            }
         } else {
             refreshAssertion()
         }

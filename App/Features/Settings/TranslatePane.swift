@@ -10,6 +10,9 @@ import SwiftUI
 struct TranslatePane: View {
     @ObservedObject private var settings = TranslationSettings.shared
     @ObservedObject private var shortcuts = ShortcutSettings.shared
+    /// Cached executable probe so dragging panel-size sliders doesn't hit
+    /// `FileManager.isExecutableFile` at 60 fps.
+    @State private var resolvedPath: String?
 
     var body: some View {
         Form {
@@ -69,21 +72,44 @@ struct TranslatePane: View {
 
             Section {
                 LabeledContent("Width") {
-                    HStack {
+                    HStack(spacing: 8) {
                         Slider(value: $settings.panelWidth, in: TranslationSettings.panelWidthRange)
-                        Text("\(Int(settings.panelWidth)) pt").monospacedDigit().frame(width: 56, alignment: .trailing)
+                            .frame(width: 150)
+                            .accessibilityLabel("Translation panel width")
+                        Text("\(Int(settings.panelWidth.rounded())) pt")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 56, alignment: .trailing)
                     }
                 }
                 LabeledContent("Height") {
-                    HStack {
+                    HStack(spacing: 8) {
                         Slider(value: $settings.panelHeight, in: TranslationSettings.panelHeightRange)
-                        Text("\(Int(settings.panelHeight)) pt").monospacedDigit().frame(width: 56, alignment: .trailing)
+                            .frame(width: 150)
+                            .accessibilityLabel("Translation panel height")
+                        Text("\(Int(settings.panelHeight.rounded())) pt")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 56, alignment: .trailing)
+                    }
+                }
+                LabeledContent("Font size") {
+                    HStack(spacing: 8) {
+                        Slider(value: $settings.fontSize,
+                               in: TranslationSettings.fontSizeRange, step: 1)
+                            .frame(width: 150)
+                            .accessibilityLabel("Translation font size")
+                        Text("\(Int(settings.fontSize.rounded())) pt")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 56, alignment: .trailing)
                     }
                 }
                 Toggle("Border around panel", isOn: $settings.borderEnabled)
                 if settings.borderEnabled {
                     LabeledContent("Border color") {
-                        BorderedColorWell(selection: $settings.borderColor)
+                        BorderedColorWell(selection: $settings.borderColor,
+                                          label: "Translation panel border color")
                     }
                     LabeledContent("Border width") {
                         HStack(spacing: 8) {
@@ -92,8 +118,9 @@ struct TranslatePane: View {
                                 .frame(width: 150)
                                 .accessibilityLabel("Border width")
                             Text("\(Int(settings.borderWidth.rounded())) pt")
-                                .font(.system(size: 11).monospacedDigit())
+                                .font(.callout.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .frame(width: 56, alignment: .trailing)
                         }
                     }
                 }
@@ -101,7 +128,8 @@ struct TranslatePane: View {
                 Text("Panel")
             } footer: {
                 Text("Drag the panel by its title bar or resize it by its edges; it reopens where "
-                     + "and as you left it. Esc closes "
+                     + "and as you left it. Use ⌘+/⌘−/⌘0 inside the panel to adjust or reset the "
+                     + "font size. Esc closes "
                      + "it unless you've typed into the source text — then use Close or ⌘W. "
                      + "⌘↩ translates the source text again.")
                     .font(.caption)
@@ -131,13 +159,20 @@ struct TranslatePane: View {
             .disabled(!settings.isEnabled)
         }
         .formStyle(.grouped)
+        .onAppear { refreshExecutableStatus() }
+        .onChange(of: settings.backend) { _, _ in refreshExecutableStatus() }
+        .onChange(of: settings.path(for: settings.backend)) { _, _ in refreshExecutableStatus() }
     }
 
     // MARK: - Pieces
 
+    private func refreshExecutableStatus() {
+        resolvedPath = TranslationService.shared.resolvedExecutablePath(for: settings.backend)
+    }
+
     @ViewBuilder
     private var status: some View {
-        if let path = TranslationService.shared.resolvedExecutablePath(for: settings.backend) {
+        if let path = resolvedPath {
             HStack(spacing: 4) {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                 Text("Found at \(path)")

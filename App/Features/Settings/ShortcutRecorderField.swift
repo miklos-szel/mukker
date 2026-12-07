@@ -36,6 +36,14 @@ struct ShortcutRecorderField: NSViewRepresentable {
         }
     }
 
+    /// Display label for `combo`. Note: Carbon `kVK_ANSI_A` is keyCode `0`, so
+    /// only a nil key or an all-zero combo (`keyCode == 0 && modifiers == 0`)
+    /// counts as unset.
+    nonisolated static func displayTitle(for combo: KeyCombo) -> String {
+        let isEmpty = combo.key == nil || (combo.carbonKeyCode == 0 && combo.carbonModifiers == 0)
+        return isEmpty ? "Record Shortcut" : combo.description
+    }
+
     final class Coordinator {
         var parent: ShortcutRecorderField
         init(_ parent: ShortcutRecorderField) { self.parent = parent }
@@ -45,17 +53,19 @@ struct ShortcutRecorderField: NSViewRepresentable {
     ///
     /// While recording it holds an app-wide local key monitor that swallows every
     /// key-down, so recording must end whenever the field stops being where the
-    /// user is typing: the view leaving its window, the window resigning key, or
-    /// the button going away — otherwise the monitor outlives the field and eats
-    /// keystrokes all over the app.
+    /// user is typing: the view leaving its window, clicking outside the button,
+    /// another recorder arming, the window resigning key, or the button going away.
     final class RecorderButton: NSButton {
+        private static weak var activeRecorder: RecorderButton?
+
         var onRecord: ((KeyCombo) -> Void)?
-        var combo: KeyCombo = KeyCombo(carbonKeyCode: 0) {
+        var combo: KeyCombo = KeyCombo(carbonKeyCode: 0, carbonModifiers: 0) {
             didSet { if !recording { refreshTitle() } }
         }
 
         private var recording = false
-        private var monitor: Any?
+        private var keyMonitor: Any?
+        private var clickMonitor: Any?
         private var resignKeyObserver: NSObjectProtocol?
 
         init() {
@@ -64,6 +74,7 @@ struct ShortcutRecorderField: NSViewRepresentable {
             setButtonType(.momentaryPushIn)
             target = self
             action = #selector(beginRecording)
+            setAccessibilityRole(.button)
             refreshTitle()
         }
 
@@ -71,8 +82,12 @@ struct ShortcutRecorderField: NSViewRepresentable {
         required init?(coder: NSCoder) { fatalError() }
 
         deinit {
-            if let monitor { NSEvent.removeMonitor(monitor) }
+            if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+            if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
             if let resignKeyObserver { NotificationCenter.default.removeObserver(resignKeyObserver) }
+            if recording {
+                MainActor.assumeIsolated { HotKeyManager.shared.resume() }
+            }
         }
 
         override func viewDidMoveToWindow() {
@@ -81,13 +96,34 @@ struct ShortcutRecorderField: NSViewRepresentable {
         }
 
         @objc private func beginRecording() {
-            guard !recording else { return }
+            guard !recording else {
+                stopRecording()
+                return
+            }
+            // Only one recorder may listen at a time.
+            if let previous = Self.activeRecorder, previous !== self {
+                previous.stopRecording()
+            }
+            Self.activeRecorder = self
             recording = true
+            // Suspend live Carbon hotkeys so pressing an already-bound combo
+            // records it instead of firing that action.
+            HotKeyManager.shared.suspend()
             title = "Type shortcut…"
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            setAccessibilityLabel("Type shortcut")
+
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
                 guard let self else { return event }
                 self.capture(event)
                 return nil   // swallow the event while recording
+            }
+            clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                guard let self else { return event }
+                let point = self.convert(event.locationInWindow, from: nil)
+                if event.window !== self.window || !self.bounds.contains(point) {
+                    self.stopRecording()
+                }
+                return event
             }
             if let window {
                 resignKeyObserver = NotificationCenter.default.addObserver(
@@ -120,17 +156,23 @@ struct ShortcutRecorderField: NSViewRepresentable {
         }
 
         private func stopRecording() {
-            if let monitor { NSEvent.removeMonitor(monitor) }
-            monitor = nil
+            if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+            keyMonitor = nil
+            if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+            clickMonitor = nil
             if let resignKeyObserver { NotificationCenter.default.removeObserver(resignKeyObserver) }
             resignKeyObserver = nil
             guard recording else { return }
             recording = false
+            if Self.activeRecorder === self { Self.activeRecorder = nil }
+            HotKeyManager.shared.resume()
             refreshTitle()
         }
 
         private func refreshTitle() {
-            title = combo.carbonKeyCode == 0 ? "Record Shortcut" : combo.description
+            let label = ShortcutRecorderField.displayTitle(for: combo)
+            title = label
+            setAccessibilityLabel("Shortcut: \(label)")
         }
     }
 }

@@ -12,13 +12,13 @@ final class ScrollingCaptureService {
     var onComplete: ((CGImage, CGFloat) -> Void)?
 
     private let overlay = SelectionOverlayController()
-    private var isCapturing = false
+    private(set) var isCapturing = false
 
     /// Hard caps so a runaway page can't loop forever.
     private let maxIterations = 400
 
     func capture() {
-        guard !isCapturing else { return }
+        guard !isCapturing, !CaptureCoordinator.shared.isCapturing else { return }
         guard PermissionsService.shared.ensureScreenRecording() else { return }
         guard PermissionsService.shared.ensureAccessibility(
             reason: "Scrolling capture needs Accessibility access to scroll the target automatically."
@@ -77,7 +77,9 @@ final class ScrollingCaptureService {
 
         let stepPoints = max(40, regionPoints.height * 0.85)
         var strips: [CGImage] = [firstFrame]
-        var previousSignatures = ImageStitcher.rowSignatures(firstFrame)
+        var previousSignatures = await Task.detached(priority: .userInitiated) {
+            ImageStitcher.rowSignatures(firstFrame)
+        }.value
         var totalHeight = pixelHeight
         var staleCount = 0
 
@@ -89,9 +91,12 @@ final class ScrollingCaptureService {
                 sourceRect: regionPoints,
                 pixelSize: CGSize(width: pixelWidth, height: pixelHeight)) else { break }
 
-            let signatures = ImageStitcher.rowSignatures(frame)
-            let advanced = ImageStitcher.scrollDistance(base: previousSignatures,
-                                                        next: signatures, maxStep: pixelHeight)
+            let baseSigs = previousSignatures
+            let (signatures, advanced) = await Task.detached(priority: .userInitiated) {
+                let sigs = ImageStitcher.rowSignatures(frame)
+                let dist = ImageStitcher.scrollDistance(base: baseSigs, next: sigs, maxStep: pixelHeight)
+                return (sigs, dist)
+            }.value
             if advanced <= 1 {
                 staleCount += 1
                 if staleCount >= 2 { break }   // bottom reached
@@ -108,7 +113,11 @@ final class ScrollingCaptureService {
             if totalHeight >= settings.scrollMaxHeight { break }
         }
 
-        guard let stitched = ImageStitcher.verticalStack(strips, width: pixelWidth) else {
+        let finalStrips = strips
+        let stitched = await Task.detached(priority: .userInitiated) {
+            ImageStitcher.verticalStack(finalStrips, width: pixelWidth)
+        }.value
+        guard let stitched else {
             Log.capture.error("scrolling capture: nothing to stitch")
             return
         }

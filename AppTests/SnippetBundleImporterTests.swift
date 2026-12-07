@@ -96,4 +96,33 @@ final class SnippetBundleImporterTests: XCTestCase {
         let importedSnippets = try importRepo.snippets(in: cid)
         XCTAssertEqual(importedSnippets.count, 3)
     }
+
+    func testEmptyUIDSnippetsDoNotOverwriteEachOther() throws {
+        let db = try AppDatabase(inMemory: true)
+        let repo = SnippetRepository(database: db)
+        let col = try repo.importCollection(
+            name: "EmptyUIDs",
+            keywordPrefix: "",
+            keywordSuffix: "",
+            snippets: [
+                (name: "First", keyword: nil, content: "one", uid: ""),
+                (name: "Second", keyword: nil, content: "two", uid: "")
+            ]
+        )
+        let stored = try repo.snippets(in: try XCTUnwrap(col.id))
+        XCTAssertEqual(stored.count, 2)
+    }
+
+    func testMukkerImporterRejectsEmptyCollections() throws {
+        let db = try AppDatabase(inMemory: true)
+        let repo = SnippetRepository(database: db)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mukker-empty-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let json = """
+        {"format":"\(Branding.snippetExportFormat)","exportedAt":"2026-01-01T00:00:00Z","collections":[]}
+        """
+        try Data(json.utf8).write(to: url)
+        XCTAssertThrowsError(try MukkerImporter(repository: repo).importFile(at: url))
+    }
 }

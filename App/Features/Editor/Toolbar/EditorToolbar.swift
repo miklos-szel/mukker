@@ -200,22 +200,35 @@ struct EditorToolbar: View {
 
     // MARK: - Contextual style controls
 
+    /// The annotation kind currently targeted by the toolbar — the selected
+    /// annotation's kind if one is selected, else the active drawing tool's kind.
+    private var styledKind: AnnotationKind? {
+        if let id = viewModel.selectedID,
+           let a = viewModel.annotations.first(where: { $0.id == id }) {
+            return a.kind
+        }
+        return viewModel.activeTool.annotationKind
+    }
+
     /// True when the text tool is active or a text annotation is selected — the
     /// context in which the width slider means *font size* and the background
     /// toggle applies.
     private var showsTextControls: Bool {
-        if viewModel.activeTool == .text { return true }
-        if let id = viewModel.selectedID {
-            return viewModel.annotations.first(where: { $0.id == id })?.kind == .text
-        }
-        return false
+        styledKind == .text
     }
 
-    /// Style only applies to tools that draw something. `select`, `hand` and
-    /// `crop` hide it entirely — unless an annotation is selected, whose style the
-    /// controls then edit.
+    /// Style only applies to tools/selections that actually use color or width.
+    /// `select`, `hand`, `crop`, and `blur` hide it entirely.
     private var showsStyleControls: Bool {
-        viewModel.activeTool.annotationKind != nil || viewModel.selectedID != nil
+        guard let kind = styledKind else { return false }
+        return kind != .blur
+    }
+
+    /// `highlight` and `counter` ignore stroke thickness, so only show the
+    /// width/size slider when the active kind actually uses it.
+    private var showsWidthControl: Bool {
+        guard let kind = styledKind else { return false }
+        return kind != .highlight && kind != .counter && kind != .blur
     }
 
     private var styleControls: some View {
@@ -225,8 +238,10 @@ struct EditorToolbar: View {
                 viewModel.setColor(color)
             }
 
-            separator
-            widthControl
+            if showsWidthControl {
+                separator
+                widthControl
+            }
         }
     }
 

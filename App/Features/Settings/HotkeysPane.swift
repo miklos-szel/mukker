@@ -5,6 +5,7 @@ import SwiftUI
 /// `ShortcutSettings`, so a change here re-registers the live hotkey immediately.
 struct HotkeysPane: View {
     @ObservedObject private var shortcuts = ShortcutSettings.shared
+    @State private var showResetConfirm = false
 
     var body: some View {
         Form {
@@ -34,10 +35,17 @@ struct HotkeysPane: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Reset All") { shortcuts.resetToDefaults() }
+                    Button("Reset All…") { showResetConfirm = true }
                 }
             }
         }
         .formStyle(.grouped)
+        .confirmationDialog("Reset all global shortcuts?", isPresented: $showResetConfirm) {
+            Button("Reset All Shortcuts", role: .destructive) {
+                shortcuts.resetToDefaults()
+            }
+        } message: {
+            Text("This resets every global shortcut across Clipboard, Capture, Windows, Translate, and Dictation back to its default.")
+        }
     }
 }

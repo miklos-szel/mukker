@@ -14,6 +14,7 @@ struct ToolGestureHandler: View {
     @ObservedObject var viewModel: EditorViewModel
     /// The full interactive area (workspace = content + drawable margin).
     let bounds: CGRect
+    var isPanning: Bool = false
     /// Visual-only pan callbacks for the hand tool (translation in screen points).
     var onPan: (CGSize) -> Void = { _ in }
     var onPanEnded: () -> Void = {}
@@ -29,6 +30,26 @@ struct ToolGestureHandler: View {
             textEditor
         }
         .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let loc):
+                updateCursor(at: loc + origin)
+            case .ended:
+                NSCursor.arrow.set()
+            }
+        }
+    }
+
+    private func updateCursor(at canvasPoint: CGPoint) {
+        if viewModel.activeTool == .select,
+           viewModel.editingTextID == nil,
+           let id = viewModel.selectedID,
+           let a = viewModel.annotations.first(where: { $0.id == id }),
+           let handle = viewModel.handleHit(at: canvasPoint, of: a) {
+            EditorCursors.cursor(for: handle).set()
+            return
+        }
+        EditorCursors.cursor(for: viewModel.activeTool, panning: isPanning).set()
     }
 
     @ViewBuilder
@@ -102,19 +123,22 @@ struct ToolGestureHandler: View {
         if let id = viewModel.editingTextID,
            let a = viewModel.annotations.first(where: { $0.id == id }) {
             let hasBg = a.style.textBackground
+            let fg = AnnotationLayer.contrastingTextColor(for: a.style)
             // AppKit-backed field that makes itself first responder on appear, so a
             // single click with the text tool drops straight into typing (SwiftUI's
             // @FocusState is unreliable for fields hosted in our custom NSWindow).
             InlineTextField(text: viewModel.textBinding(for: id),
                             fontSize: a.style.fontSize,
-                            color: NSColor(hasBg ? a.style.textColor : a.style.color),
+                            color: NSColor(fg),
                             onCommit: { viewModel.editingTextID = nil })
                 .fixedSize()
                 .padding(.horizontal, hasBg ? 8 : 0)
                 .padding(.vertical, hasBg ? 4 : 0)
                 .background(hasBg ? a.style.color : .clear, in: RoundedRectangle(cornerRadius: 6))
-                .offset(x: a.rect.minX - origin.x - (hasBg ? 8 : 0),
-                        y: a.rect.minY - origin.y - (hasBg ? 4 : 0))
+                // Matches `AnnotationLayer.drawText` (`pill.origin == a.rect.origin`)
+                // so the pill stays pixel-stationary on commit and re-edit.
+                .offset(x: a.rect.minX - origin.x,
+                        y: a.rect.minY - origin.y)
         }
     }
 }

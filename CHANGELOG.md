@@ -3,13 +3,46 @@
 All notable changes to Mukker are documented here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [1.6.1] - 2026-12-07
 
 ### Added
+- **Translation panel font size (macOS).** Set the translation text size (`11–28 pt`, default `14 pt`)
+  in **Settings → Translate → Panel**, or adjust it live inside the translation panel with
+  **⌘+** / **⌘−** and reset with **⌘0**.
 - **Windows: translate to a default language and copy the selection.** The Windows version gains
   the default-language shortcut (**Ctrl+Shift+T**; Hungarian from English and German, German from
   Hungarian, set in **Settings → Translate → Default target**), and a translated selection is
   copied to the clipboard too, as on the Mac.
+
+### Changed
+- **Left sidebar navigation in Settings (macOS).** Replaced the crowded 12-tab top bar with a native
+  macOS left sidebar grouped into *Features* and *General*, with consistent slider widths and
+  fixed-width monospaced readouts across every pane.
+- **Fast Append cleans up the temporary copy.** Double-tapping **⌘C** to merge onto the previous
+  text entry now removes the unmerged second-copy fragment from clipboard history so history stays
+  clean, and no longer installs a global key monitor while Fast Append is turned off.
+- **Smoother performance across clipboard, capture, dictation and settings.** Enabled SQLite WAL
+  mode, batched cache updates, moved scrolling-capture stitching (with Accelerate SIMD matching),
+  Forever History archiving, preview decoding and snippet imports off the main thread, eliminated
+  idle bandwidth preference writes and stopped background Settings polling when the window is closed.
+
+### Fixed
+- **Clipboard, Snippets & Popup:** Fixed **⌘⇧V** plain-text paste on rich-text clips, prevented
+  pasteboard clearing when a sidecar file is missing, stopped `Paster` and `ClipboardMonitor`
+  re-entrancy races, fixed `⌘A` → `←` in the popup search field, added standard Edit/Window menu
+  shortcuts (**⌘C/⌘V/⌘X/⌘A/⌘Z/⌘W**) in Settings and Snippets Manager, autosaved snippet edits on
+  window close/quit, and hardened `.alfredsnippets` and HTML/CSS sanitization.
+- **Capture & Annotation Editor:** Fixed area/scrolling capture overlap, prevented 1-row false
+  matches at the bottom of scrolling captures, kept the magnifier loupe centered near screen edges,
+  fixed editor tool shortcuts with Caps Lock on, wheel zoom attachment, resize handle cursors,
+  pan reset on Fit/Crop, white-on-white text contrast, blur edge bleed and text undo grouping.
+- **Dictation & Translate:** Fixed right **⌥** misfires on **⌘⌥E** and left/right Option
+  distinction, audio-route interruption recovery, model unload after cancelled/short recordings,
+  atomic model downloads, and translation timeout cleanup.
+- **System Services & UI Polish:** Fixed Razer IOKit port leaks and CRC validation, CoreAudio
+  device-name memory handling, Keep Awake expiry rescheduling after sleep, Calendar DST/timezone
+  and outline clipping, hourly chime retain cycles, **⌘A** shortcut recording display, and bezel
+  content insets in the Popup and Translate panels.
 
 ## [1.5.0] - 2026-11-27
 

@@ -35,12 +35,21 @@ struct RichTextView: NSViewRepresentable {
         // means same content).
         guard context.coordinator.loadedPath != rtfPath else { return }
         context.coordinator.loadedPath = rtfPath
-        let attr = (try? NSAttributedString(
-            url: URL(fileURLWithPath: rtfPath),
-            options: [.documentType: NSAttributedString.DocumentType.rtf],
-            documentAttributes: nil))
-            ?? NSAttributedString(string: "")
-        textView.textStorage?.setAttributedString(attr)
+        let targetPath = rtfPath
+        textView.textStorage?.setAttributedString(NSAttributedString(string: ""))
+        textView.scroll(.zero)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let attr = (try? NSAttributedString(
+                url: URL(fileURLWithPath: targetPath),
+                options: [.documentType: NSAttributedString.DocumentType.rtf],
+                documentAttributes: nil))
+                ?? NSAttributedString(string: "")
+            DispatchQueue.main.async { [weak textView, weak coordinator = context.coordinator] in
+                guard let textView, coordinator?.loadedPath == targetPath else { return }
+                textView.textStorage?.setAttributedString(attr)
+                textView.scroll(.zero)
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }

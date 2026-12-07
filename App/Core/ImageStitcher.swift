@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 
 /// Stitches the frames of a scrolling capture into one tall image by matching
@@ -46,27 +47,44 @@ enum ImageStitcher {
     /// How far (in pixels) `next` advanced past `base` — i.e. how many new rows
     /// appeared at the bottom. 0 means no new content (bottom reached / identical
     /// frames). Found by matching `next`'s top against `base`'s bottom.
+    ///
+    /// Requires a minimum overlap so a 1-row match on uniform background margins
+    /// at the bottom of a page can't falsely report a full-viewport advance.
     static func scrollDistance(base: [Double], next: [Double], maxStep: Int) -> Int {
         let height = min(base.count, next.count)
         guard height > 1 else { return 0 }
-        let upper = min(maxStep, height - 1)
+        let minOverlap = min(max(24, height / 6), max(1, height / 3))
+        let upper = min(maxStep, height - minOverlap)
+        guard upper >= 0 else { return 0 }
 
-        var bestOffset = 0
-        var bestScore = Double.greatestFiniteMagnitude
-        for d in 0...upper {
-            let overlap = height - d
-            var score = 0.0
-            for i in 0..<overlap {
-                let diff = base[d + i] - next[i]
-                score += diff * diff
-            }
-            score /= Double(overlap)
-            if score < bestScore {
-                bestScore = score
-                bestOffset = d
+        return base.withUnsafeBufferPointer { baseBuf in
+            next.withUnsafeBufferPointer { nextBuf in
+                guard let basePtr = baseBuf.baseAddress, let nextPtr = nextBuf.baseAddress else { return 0 }
+
+                func mse(for d: Int) -> Double {
+                    let overlap = height - d
+                    var sumSq = 0.0
+                    vDSP_distancesqD(basePtr + d, 1, nextPtr, 1, &sumSq, vDSP_Length(overlap))
+                    return sumSq / Double(overlap)
+                }
+
+                var bestOffset = 0
+                var bestScore = mse(for: 0)
+                // Identical frames stop immediately without scanning the rest of the viewport.
+                if bestScore < 1e-4 { return 0 }
+
+                if upper >= 1 {
+                    for d in 1...upper {
+                        let score = mse(for: d)
+                        if score < bestScore {
+                            bestScore = score
+                            bestOffset = d
+                        }
+                    }
+                }
+                return bestOffset
             }
         }
-        return bestOffset
     }
 
     /// Composites `strips` top → bottom into a single image of the given width.

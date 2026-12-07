@@ -63,7 +63,7 @@ final class SelectedTextReader {
         case waking(pid: pid_t)
     }
 
-    private static let messagingTimeout: Float = 0.5
+    private nonisolated static let messagingTimeout: Float = 0.5
 
     /// How far up from the focused element to look for a web area that
     /// carries the text-marker selection (Safari/WebKit page text).
@@ -222,7 +222,10 @@ final class SelectedTextReader {
         mutating func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
             guard let value = value(element, attribute),
                   CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-            return (value as! AXUIElement)
+            let result = (value as! AXUIElement)
+            // Per-element AX timeouts aren't inherited by parent/child lookups.
+            AXUIElementSetMessagingTimeout(result, SelectedTextReader.messagingTimeout)
+            return result
         }
 
         mutating func string(_ element: AXUIElement, _ attribute: String) -> String? {
