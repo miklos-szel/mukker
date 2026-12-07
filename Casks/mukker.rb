@@ -6,8 +6,8 @@
 #   brew tap miklos-szel/mukker https://github.com/miklos-szel/mukker
 #   brew install --cask miklos-szel/mukker/mukker
 cask "mukker" do
-  version "1.5.0"
-  sha256 "918bc34af986b908396272ebf92500c2b6c733c95a931aa15671b78f5ec1f9d4"
+  version "1.6.1"
+  sha256 "5a425a18c61d791f22dd47cc58e15aa0fdd5a5ae32063c51470972c960d219b1"
 
   url "https://github.com/miklos-szel/mukker/releases/download/v#{version}/Mukker-#{version}.dmg"
   name "Mukker"
