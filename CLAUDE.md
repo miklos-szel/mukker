@@ -108,7 +108,7 @@ make test-one ONLY=SnippetBundleImporterTests/testParsesProvidedFixture   # sing
 make run          # quit any running instance, build, launch
 make rebuild      # quit + clean + regenerate + build + launch
 make quit         # quit cleanly (no Dock icon, so AppleScript/pkill)
-make dmg          # Release .dmg into dist/ (ad-hoc signed)
+make dmg          # Release .dmg into dist/ (ad-hoc, or Developer ID + notarized — see Code signing)
 make tap-status   # show the local Homebrew tap checkout (git status/remote/last commit)
 make brew-upgrade # brew update, show the tap, brew upgrade --cask mukker
 ```
@@ -712,11 +712,12 @@ halves — the press machine, `DictationLanguagePlan`, the catalog, `sha256(of:)
 settings — are covered by `AppTests/DictationTests.swift`; the mic, key monitor and model are
 verified by hand (`MUKKER_DICTATE_FILE`).
 
-- **Library validation is off** (`com.apple.security.cs.disable-library-validation` in
-  `App/Resources/App.entitlements`). The embedded `CTranscribe.framework` is ad-hoc signed like
-  the app, ad-hoc signatures have no Team ID, and the hardened runtime then refuses to map it —
-  1.4.0 aborted at launch from `/Applications` for exactly that. Keep it until the app gets a real
-  Developer ID, and **launch the `make dmg` build** (not just `make build`) after touching signing.
+- **Library validation is off only for ad-hoc builds** (`com.apple.security.cs.disable-library-validation`
+  in `App/Resources/App.entitlements`). An ad-hoc `CTranscribe.framework` has no Team ID, and the
+  hardened runtime then refuses to map it — 1.4.0 aborted at launch from `/Applications` for exactly
+  that. Developer ID builds (releases) use `App.DeveloperID.entitlements` without it, because the
+  framework is re-signed with the app's Team ID. **Launch the `make dmg` build** (not just
+  `make build`) after touching signing.
 - **The engine is vendored.** `Vendor/TranscribeCpp` is a local SwiftPM package: the upstream
   Swift wrapper copied verbatim from a transcribe.cpp tag, plus a remote `binaryTarget` (the
   release's `TranscribeCpp.xcframework.zip`, a dynamic framework embedded in the app) with its
@@ -816,8 +817,18 @@ without a real window or a permission grant; the AX half is verified by hand.
   `export`). View with
   `log show --predicate 'subsystem == "com.mukker.Mukker"' --info --last 1m` (the subsystem is the
   bundle ID).
-- **Code signing:** ad-hoc only (`CODE_SIGN_IDENTITY: "-"`); hardened runtime auto-disabled. Don't
-  add entitlements requiring a real Developer ID without coordinating with the user.
+- **Code signing:** local and Debug builds are ad-hoc (`CODE_SIGN_IDENTITY: "-"`). **Releases are
+  Developer ID signed and notarized** (Sedge GmbH, team `247R6BS6C4`, since 1.6.2).
+  `scripts/build-dmg.sh` switches on `DEVELOPER_ID_IDENTITY` + `DEVELOPMENT_TEAM` (hardened runtime,
+  timestamp, `ENTITLEMENTS_VARIANT=.DeveloperID`, `CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO` — Apple's
+  notary rejects `get-task-allow`) and notarizes + staples when `NOTARY_PROFILE` (local keychain
+  profile `mukker`) or `NOTARY_KEY_PATH`/`NOTARY_KEY_ID`/`NOTARY_ISSUER` (CI) is set. Pass these as
+  environment variables, never edit `project.yml` for them: a command-line build setting applies to
+  every SwiftPM target too, which is why the entitlements file is picked by a variable only the app
+  target reads. CI imports the certificate from the `DEVELOPER_ID_CERT_P12`/`_PASSWORD`,
+  `APPLE_TEAM_ID` and `NOTARY_API_KEY_P8`/`_ID`/`_ISSUER` secrets; without them the workflow falls
+  back to ad-hoc. Changing the signing identity resets TCC grants (Accessibility, Screen Recording,
+  Microphone, Calendar). Never commit `.p8`/`.p12`/`.cer` files (they are git-ignored).
 - **Always work on a feature branch.** Never commit directly to `main`. Create **one** branch off
   `main` and keep using it for a working session — don't spin up a branch per request.
 - **Commit regularly.** After every confirmed-working feature, make a focused commit.
@@ -828,8 +839,7 @@ without a real window or a permission grant; the AX half is verified by hand.
   before publishing if the section is missing. To cut a release: bump `CFBundleShortVersionString`/
   `CFBundleVersion` in `project.yml`, update `CHANGELOG.md`, commit, then
   `git tag vX.Y.Z && git push origin vX.Y.Z`. **This repo doubles as its own Homebrew tap**:
-  `Casks/mukker.rb` is the live cask (it strips the quarantine flag on install because the build is
-  ad-hoc signed), and the release workflow rewrites its `version`/`sha256` and pushes that back to
+  `Casks/mukker.rb` is the live cask (no quarantine workaround: releases are notarized), and the release workflow rewrites its `version`/`sha256` and pushes that back to
   `main` — so never hand-edit those two lines. Because the repo is not named `homebrew-*`, users
   tap it with the two-argument form:
   `brew tap miklos-szel/mukker https://github.com/miklos-szel/mukker`.

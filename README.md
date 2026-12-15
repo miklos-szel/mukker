@@ -278,11 +278,10 @@ snippet files unreadable.
 
 ## Install
 
-Mukker ships ad-hoc-signed (no notarization).
+Mukker is signed with a Developer ID and notarized by Apple (from 1.6.2).
 
-- **DMG** — download from [Releases](https://github.com/miklos-szel/mukker/releases), open it, and drag the app to `/Applications`. On first launch, right-click → **Open** to bypass Gatekeeper.
-- **Homebrew** — this repo is its own tap, so point Homebrew at it once and install from it (the cask
-  strips the quarantine flag, so no Gatekeeper prompt):
+- **DMG** — download from [Releases](https://github.com/miklos-szel/mukker/releases), open it, and drag the app to `/Applications`. Gatekeeper opens it normally. After updating from a version before 1.6.2, macOS treats the app as new, so re-grant Accessibility, Screen Recording, Microphone and Calendar access once.
+- **Homebrew** — this repo is its own tap, so point Homebrew at it once and install from it:
 
   ```bash
   brew tap miklos-szel/mukker https://github.com/miklos-szel/mukker

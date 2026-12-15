@@ -51,7 +51,7 @@ test: generate
 test-one: generate
 	$(XCODEBUILD) -destination 'platform=macOS' test -only-testing:$(TESTS)/$(ONLY)
 
-## Build a Release .dmg into dist/ (ad-hoc signed)
+## Build a Release .dmg into dist/ (ad-hoc, or Developer ID + notarized via env vars; see scripts/build-dmg.sh)
 dmg:
 	./scripts/build-dmg.sh
 
