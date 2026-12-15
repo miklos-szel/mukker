@@ -18,14 +18,6 @@ cask "mukker" do
 
   app "Mukker.app"
 
-  # The app is ad-hoc signed (no Developer ID / notarization), so strip the
-  # quarantine flag on install to avoid the Gatekeeper "damaged/unverified" block.
-  # Declarative install steps rather than a Ruby `postflight` block, which
-  # Homebrew deprecated.
-  postflight_steps do
-    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Mukker.app"]
-  end
-
   zap trash: [
     "~/Library/Application Support/Mukker",
     "~/Library/Preferences/com.mukker.Mukker.plist",
