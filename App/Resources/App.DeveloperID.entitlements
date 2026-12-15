@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Used only for Developer ID builds (scripts/build-dmg.sh with DEVELOPER_ID_IDENTITY).
+	     Every embedded framework is re-signed with the same Team ID as the app, so library
+	     validation passes and the disable-library-validation opt-out in App.entitlements is not
+	     needed. Keep the rest of the two files identical. -->
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+</dict>
+</plist>

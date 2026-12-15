@@ -41,6 +41,51 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      # Developer ID signing + notarization. All secrets are optional: without
+      # them the build is ad-hoc signed exactly as before. The certificate goes
+      # into a throwaway keychain that is deleted with the runner.
+      - name: Import signing certificate
+        id: signing
+        env:
+          CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NOTARY_KEY: ${{ secrets.NOTARY_API_KEY_P8 }}
+        shell: bash
+        run: |
+          if [[ -z "$CERT_P12" || -z "$CERT_PASSWORD" || -z "$TEAM_ID" ]]; then
+            echo "No signing secrets; building ad-hoc."
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KC_PASS="$(uuidgen)"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          IDENTITY="$(security find-identity -v -p codesigning "$KC" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
+          if [[ -z "$IDENTITY" ]]; then
+            echo "::error::The certificate has no Developer ID Application identity."
+            exit 1
+          fi
+          {
+            echo "DEVELOPER_ID_IDENTITY=$IDENTITY"
+            echo "DEVELOPMENT_TEAM=$TEAM_ID"
+          } >> "$GITHUB_ENV"
+          if [[ -n "$NOTARY_KEY" ]]; then
+            echo "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+            {
+              echo "NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8"
+              echo "NOTARY_KEY_ID=${{ secrets.NOTARY_API_KEY_ID }}"
+              echo "NOTARY_ISSUER=${{ secrets.NOTARY_API_ISSUER }}"
+            } >> "$GITHUB_ENV"
+          fi
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
       - name: Build DMG
         run: make dmg
 
@@ -73,8 +118,12 @@ jobs:
             echo
             echo "---"
             echo
-            echo "Ad-hoc signed build. After installing via the DMG, the first launch may be blocked by Gatekeeper —"
-            echo "right-click the app and choose **Open**, or install through the Homebrew cask (which strips the quarantine flag)."
+            if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+              echo "Signed with a Developer ID and notarized by Apple."
+            else
+              echo "Ad-hoc signed build. After installing via the DMG, the first launch may be blocked by Gatekeeper —"
+              echo "right-click the app and choose **Open**, or install through the Homebrew cask (which strips the quarantine flag)."
+            fi
             echo
             echo "DMG SHA-256: \`${{ steps.sha.outputs.sha256 }}\`"
           } > release-notes.md
