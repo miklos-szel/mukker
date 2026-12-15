@@ -13,3 +13,9 @@ dist/*.dmg
 
 # Code-coverage artifact dropped by test runs
 default.profraw
+
+# Signing material must never be committed
+*.p8
+*.p12
+*.cer
+AuthKey_*
