@@ -3,6 +3,15 @@
 All notable changes to Mukker are documented here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.6.2] - 2026-12-15
+
+### Changed
+- **Signed with a Developer ID and notarized by Apple.** Releases are no longer ad-hoc signed, so
+  Gatekeeper opens the DMG without the right-click → **Open** workaround, and the hardened runtime
+  no longer needs the library-validation opt-out. Your bundle ID, settings and history are
+  unchanged, but macOS sees a new signing identity: **re-grant Accessibility, Screen Recording,
+  Microphone and Calendar access once** after updating.
+
 ## [1.6.1] - 2026-12-07
 
 ### Added
