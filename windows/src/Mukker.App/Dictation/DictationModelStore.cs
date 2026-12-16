@@ -102,7 +102,7 @@ internal sealed class DictationModelStore
                         {
                             AppHost.Log($"dictation: couldn't delete {file.FileName}: {e.Message}");
                             var message = $"Couldn't delete {file.FileName}: {e.Message}";
-                            _dispatcher.BeginInvoke(() => SetPhase(model, new(ModelPhaseKind.Failed, 0, message)));
+                            _ = _dispatcher.BeginInvoke(() => SetPhase(model, new(ModelPhaseKind.Failed, 0, message)));
                             break;
                         }
                         await Task.Delay(200).ConfigureAwait(false);
@@ -110,7 +110,7 @@ internal sealed class DictationModelStore
                 }
             }
             AppHost.Log($"dictation: deleted {model.Id}");
-            _dispatcher.BeginInvoke(() => Changed?.Invoke());
+            _ = _dispatcher.BeginInvoke(() => Changed?.Invoke());
         });
     }
 

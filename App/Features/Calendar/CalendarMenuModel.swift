@@ -30,7 +30,11 @@ final class CalendarMenuModel: ObservableObject {
     private var calendar: Calendar
     private var cancellables: Set<AnyCancellable> = []
 
-    init(settings: CalendarSettings = .shared, now: Date = Date()) {
+    convenience init(now: Date = Date()) {
+        self.init(settings: .shared, now: now)
+    }
+
+    init(settings: CalendarSettings, now: Date = Date()) {
         calendar = settings.displayCalendar
         visibleMonth = now
         selectedDay = calendar.startOfDay(for: now)

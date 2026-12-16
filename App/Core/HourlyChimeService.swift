@@ -20,7 +20,7 @@ import Combine
 ///   to.
 @MainActor
 final class HourlyChimeService: ObservableObject {
-    static let shared = HourlyChimeService()
+    static let shared = HourlyChimeService(settings: .shared)
 
     private let settings: CalendarSettings
 
@@ -31,7 +31,7 @@ final class HourlyChimeService: ObservableObject {
     /// immediately, and a local would be released mid-beep.
     private var playing: NSSound?
 
-    init(settings: CalendarSettings = .shared) {
+    init(settings: CalendarSettings) {
         self.settings = settings
     }
 

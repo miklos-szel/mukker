@@ -18,7 +18,7 @@ import IOKit.pwr_mgt
 ///   clock instead of trusting the timer.
 @MainActor
 final class KeepAwakeService: ObservableObject {
-    static let shared = KeepAwakeService()
+    static let shared = KeepAwakeService(settings: .shared)
 
     /// Whether an assertion is currently held. The only *stored* published
     /// property; the countdown deliberately isn't one. `MenuBarController`
@@ -53,7 +53,7 @@ final class KeepAwakeService: ObservableObject {
     private static let assertionTimeout: TimeInterval = 30
     private static let refreshInterval: TimeInterval = 10
 
-    init(settings: KeepAwakeSettings = .shared) {
+    init(settings: KeepAwakeSettings) {
         self.settings = settings
     }
 

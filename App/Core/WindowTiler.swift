@@ -33,13 +33,13 @@ enum TileSlot: String, CaseIterable {
 ///   activate.
 @MainActor
 final class WindowTiler {
-    static let shared = WindowTiler()
+    static let shared = WindowTiler(settings: .shared, permissions: .shared)
 
     private let settings: WindowTilingSettings
     private let permissions: PermissionsService
 
-    init(settings: WindowTilingSettings = .shared,
-         permissions: PermissionsService = .shared) {
+    init(settings: WindowTilingSettings,
+         permissions: PermissionsService) {
         self.settings = settings
         self.permissions = permissions
     }
