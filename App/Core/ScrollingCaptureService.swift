@@ -218,19 +218,15 @@ final class ScrollingCaptureService {
 private final class ScrollingCaptureProgress: NSPanel {
     private let label = NSTextField(labelWithString: "")
 
+    private static let width: CGFloat = 300
+    private static let height: CGFloat = 36
+    private static let inset: CGFloat = 8
+
+    // Keep the work before `super.init` to a single call: computing the frame
+    // inline (array + closure) crashed Xcode 26.6's optimizer (CopyPropagation)
+    // in the Release build.
     init(visibleFrame: CGRect, avoiding region: CGRect) {
-        let width: CGFloat = 300
-        let height: CGFloat = 36
-        let inset: CGFloat = 8
-        let corners = [
-            CGPoint(x: visibleFrame.midX - width / 2, y: visibleFrame.minY + inset),
-            CGPoint(x: visibleFrame.minX + inset, y: visibleFrame.minY + inset),
-            CGPoint(x: visibleFrame.maxX - width - inset, y: visibleFrame.minY + inset),
-            CGPoint(x: visibleFrame.minX + inset, y: visibleFrame.maxY - height - inset),
-            CGPoint(x: visibleFrame.maxX - width - inset, y: visibleFrame.maxY - height - inset)
-        ]
-        let frames = corners.map { CGRect(origin: $0, size: CGSize(width: width, height: height)) }
-        super.init(contentRect: frames.first { !$0.intersects(region) } ?? frames[0],
+        super.init(contentRect: Self.panelFrame(visibleFrame: visibleFrame, avoiding: region),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
@@ -241,10 +237,23 @@ private final class ScrollingCaptureProgress: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         backgroundColor = .windowBackgroundColor
 
-        label.frame = CGRect(x: inset, y: 10, width: width - 2 * inset, height: 18)
+        let inset = Self.inset
+        label.frame = CGRect(x: inset, y: 10, width: Self.width - 2 * inset, height: 18)
         label.alignment = .center
         label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         contentView?.addSubview(label)
+    }
+
+    private static func panelFrame(visibleFrame: CGRect, avoiding region: CGRect) -> CGRect {
+        let corners = [
+            CGPoint(x: visibleFrame.midX - width / 2, y: visibleFrame.minY + inset),
+            CGPoint(x: visibleFrame.minX + inset, y: visibleFrame.minY + inset),
+            CGPoint(x: visibleFrame.maxX - width - inset, y: visibleFrame.minY + inset),
+            CGPoint(x: visibleFrame.minX + inset, y: visibleFrame.maxY - height - inset),
+            CGPoint(x: visibleFrame.maxX - width - inset, y: visibleFrame.maxY - height - inset)
+        ]
+        let frames = corners.map { CGRect(origin: $0, size: CGSize(width: width, height: height)) }
+        return frames.first { !$0.intersects(region) } ?? frames[0]
     }
 
     func update(height: Int, limit: Int) {
