@@ -31,16 +31,29 @@ enum ClipboardWriter {
             retention = settings.retentionPolicy
         }
 
-        func archive(_ items: [ClipItem]) throws {
-            guard retention.archiveEnabled, !items.isEmpty else { return }
-            let directory = retention.directory
+        private var archiveDirectory: String? {
+            retention.archiveEnabled ? retention.directory : nil
+        }
+
+        private func archive(_ items: [ClipItem], to directory: String?) throws {
+            guard let directory else { return }
             for item in items { try ForeverHistoryArchive.write(item, directory: directory) }
+        }
+
+        func purge(_ repository: ClipboardRepository, kind: ClipKind, now: Date) throws -> [ClipItem] {
+            let period = retention.period(for: kind)
+            guard let seconds = period.seconds else { return [] }
+            let directory = archiveDirectory
+            return try repository.purgeOlderThan(kind: kind, cutoff: now.addingTimeInterval(-seconds),
+                archive: { try archive($0, to: directory) },
+                stillCurrent: { retention.period(for: kind) == period && archiveDirectory == directory })
         }
 
         func trim(_ repository: ClipboardRepository) throws -> [ClipItem] {
             let limit = max(1, retention.limit)
-            return try repository.trim(to: limit, archive: archive,
-                                       stillCurrent: { max(1, retention.limit) == limit })
+            let directory = archiveDirectory
+            return try repository.trim(to: limit, archive: { try archive($0, to: directory) },
+                stillCurrent: { max(1, retention.limit) == limit && archiveDirectory == directory })
         }
     }
 
@@ -61,8 +74,7 @@ enum ClipboardWriter {
                 } else if !policy.moveToTop { return }
                 guard let refreshed = try repository.fetchOne(id: id) else { return }
                 publish {
-                    if policy.moveToTop { ClipboardCache.shared.upsert(refreshed) }
-                    else { ClipboardCache.shared.update(refreshed) }
+                    ClipboardCache.shared.refreshDuplicate(refreshed, moveToTop: policy.moveToTop)
                 }
                 return
             }
@@ -74,7 +86,7 @@ enum ClipboardWriter {
                         try repository.delete(id: id)
                         throw error
                     }
-                    try repository.setRichTextPath(id: id, path: nil)
+                    try repository.clearFailedRichText(id: id, hash: inserted.contentHash, path: path)
                     inserted.richTextPath = nil
                 }
             }
@@ -117,12 +129,8 @@ enum ClipboardWriter {
             queue.async {
                 defer { formatting.leave() }
                 do {
-                    // Clear, fast append or a native RTF re-copy may have won meanwhile.
-                    guard var current = try repository.fetchOne(id: id),
-                          current.contentHash == item.contentHash, current.richTextPath == nil else { return }
-                    current.richTextPath = try attach(data, to: current, repository: repository)
-                    let updated = current
-                    publish { ClipboardCache.shared.update(updated) }
+                    guard let path = try attach(data, to: item, repository: repository) else { return }
+                    publish { ClipboardCache.shared.attachRichText(id: id, hash: item.contentHash, path: path) }
                 } catch {
                     Log.clipboard.error("Formatting update failed: \(error.localizedDescription)")
                 }
@@ -134,13 +142,9 @@ enum ClipboardWriter {
     private static func attach(_ data: Data, to item: ClipItem, repository: ClipboardRepository) throws -> String? {
         guard let id = item.id else { return nil }
         let url = AppPaths.richTextDirectory.appendingPathComponent("\(item.contentHash).rtf")
-        try repository.setRichTextPath(id: id, path: url.path)
-        do {
+        let attached = try repository.attachRichText(id: id, hash: item.contentHash, path: url.path) {
             try AppPaths.writePrivateFile(data, to: url)
-            return url.path
-        } catch {
-            try repository.setRichTextPath(id: id, path: nil)
-            throw error
         }
+        return attached ? url.path : nil
     }
 }

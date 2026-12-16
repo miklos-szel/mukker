@@ -58,6 +58,7 @@ final class ClipboardRetentionService {
         let imageRetention: RetentionPeriod
         let fileRetention: RetentionPeriod
         let maxHistoryItems: Int
+        let archiveDirectory: String?
         let keepText: Bool
         let keepImages: Bool
         let keepFiles: Bool
@@ -68,6 +69,7 @@ final class ClipboardRetentionService {
             imageRetention = settings.imageRetention
             fileRetention = settings.fileRetention
             maxHistoryItems = settings.maxHistoryItems
+            archiveDirectory = settings.foreverHistoryEnabled ? settings.foreverHistoryDirectory : nil
             keepText = settings.keepText
             keepImages = settings.keepImages
             keepFiles = settings.keepFiles
@@ -75,17 +77,12 @@ final class ClipboardRetentionService {
     }
 
     func sweepNow() {
-        let settings = ClipboardSettings.shared
-        let now = Date()
-        let policy = ClipboardWriter.Policy(settings)
-        let cutoffs = ClipKind.allCases.compactMap { kind -> (ClipKind, Date)? in
-            settings.retention(for: kind).seconds.map { (kind, now.addingTimeInterval(-$0)) }
-        }
+        let policy = ClipboardWriter.Policy(.shared)
         ClipboardWriter.queue.async { [repository] in
             var didDelete = false
-            for (kind, cutoff) in cutoffs {
+            for kind in ClipKind.allCases {
                 do {
-                    let removed = try repository.purgeOlderThan(kind: kind, cutoff: cutoff, archive: policy.archive)
+                    let removed = try policy.purge(repository, kind: kind, now: Date())
                     if !removed.isEmpty { didDelete = true }
                 } catch {
                     Log.clipboard.error("Retention failed for \(kind.rawValue): \(error.localizedDescription)")

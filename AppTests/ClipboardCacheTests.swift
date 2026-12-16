@@ -17,6 +17,25 @@ final class ClipboardCacheTests: XCTestCase {
                  sourceApp: app, createdAt: Date(), pinned: false, contentHash: hash, lastUsedAt: nil)
     }
 
+    func testLateFormattingPreservesNewerStateAndRejectsMergedContent() throws {
+        let (cache, _) = try makeCache()
+        var original = textItem("plain", hash: "old").withID(1)
+        cache.insertNew(original)
+        cache.togglePinned(id: 1)
+        cache.bumpLastUsed(id: 1)
+        var expected = try XCTUnwrap(cache.items.first)
+        expected.richTextPath = "/tmp/old.rtf"
+        cache.attachRichText(id: 1, hash: "old", path: "/tmp/old.rtf")
+        XCTAssertEqual(cache.items.first, expected)
+
+        let merged = textItem("merged", hash: "new").withID(1)
+        cache.update(merged)
+        cache.attachRichText(id: 1, hash: "old", path: "/tmp/old.rtf")
+        original.richTextPath = "/tmp/old.rtf"
+        cache.refreshDuplicate(original, moveToTop: true)
+        XCTAssertEqual(cache.items.first, merged)
+    }
+
     func testFilterMatchesContentPreviewAndApp() throws {
         let (cache, repo) = try makeCache()
         let a = try XCTUnwrap(try repo.insertIfNew(textItem("hello world", app: "com.apple.Notes", hash: "h1")))

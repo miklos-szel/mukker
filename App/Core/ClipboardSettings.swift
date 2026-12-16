@@ -118,6 +118,16 @@ final class ClipboardSettings: ObservableObject {
     struct RetentionPolicy: @unchecked Sendable {
         fileprivate let defaults: UserDefaults
         var limit: Int { defaults.object(forKey: "maxHistoryItems") as? Int ?? 1000 }
+        func period(for kind: ClipKind) -> RetentionPeriod {
+            let key: String
+            switch kind {
+            case .text: key = "clip.textRetention"
+            case .image: key = "clip.imageRetention"
+            case .file: key = "clip.fileRetention"
+            }
+            return defaults.string(forKey: key).flatMap(RetentionPeriod.init(rawValue:)) ?? .month
+        }
+
         var archiveEnabled: Bool { defaults.bool(forKey: "clip.foreverHistoryEnabled") }
         var directory: String {
             defaults.string(forKey: "clip.foreverHistoryDirectory") ?? AppPaths.defaultForeverHistoryDirectory.path
@@ -233,15 +243,15 @@ final class ClipboardSettings: ObservableObject {
         set { setBool(newValue, "clip.keepFiles") }
     }
     var textRetention: RetentionPeriod {
-        get { enumValue("clip.textRetention", default: .month) }
+        get { retentionPolicy.period(for: .text) }
         set { setEnum(newValue, "clip.textRetention") }
     }
     var imageRetention: RetentionPeriod {
-        get { enumValue("clip.imageRetention", default: .month) }
+        get { retentionPolicy.period(for: .image) }
         set { setEnum(newValue, "clip.imageRetention") }
     }
     var fileRetention: RetentionPeriod {
-        get { enumValue("clip.fileRetention", default: .month) }
+        get { retentionPolicy.period(for: .file) }
         set { setEnum(newValue, "clip.fileRetention") }
     }
     var moveToTopOnUse: Bool {

@@ -115,6 +115,28 @@ final class ClipboardCache: ObservableObject {
         items = next
     }
 
+    /// Formatting may finish after a merge, pin or paste has been published.
+    func attachRichText(id: Int64, hash: String, path: String) {
+        guard let index = items.firstIndex(where: { $0.id == id }),
+              items[index].contentHash == hash, items[index].richTextPath == nil else { return }
+        items[index].richTextPath = path
+    }
+
+    func refreshDuplicate(_ saved: ClipItem, moveToTop: Bool) {
+        guard let id = saved.id else { return }
+        guard let original = items.first(where: { $0.id == id }) else {
+            if moveToTop { insertNew(saved) }
+            return
+        }
+        guard original.contentHash == saved.contentHash else { return }
+        var current = original
+        if current.richTextPath == nil { current.richTextPath = saved.richTextPath }
+        if moveToTop, saved.effectiveTimestamp > current.effectiveTimestamp {
+            current.lastUsedAt = saved.lastUsedAt
+        }
+        if current != original { update(current) }
+    }
+
     func update(_ item: ClipItem) {
         guard let id = item.id, let idx = items.firstIndex(where: { $0.id == id }) else { return }
         var next = items

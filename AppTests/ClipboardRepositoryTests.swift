@@ -227,17 +227,60 @@ final class ClipboardRepositoryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: rtfPath), "clearHistory should remove the RTF")
     }
 
-    func testSetRichTextPathUpdatesExistingRow() throws {
+    func testDelayedFormattingRequiresOriginalHashAndEmptyPath() throws {
         let repo = try makeRepo()
-        let item = try XCTUnwrap(try repo.insertIfNew(textItem("plain first", createdAt: Date(), hash: "pf")))
-        let id = try XCTUnwrap(item.id)
-
-        try repo.setRichTextPath(id: id, path: "/tmp/pf.rtf")
-        XCTAssertEqual(try repo.fetchOne(id: id)?.richTextPath, "/tmp/pf.rtf")
-        XCTAssertEqual(try repo.fetchOne(id: id)?.textContent, "plain first", "only the path changes")
-
-        try repo.setRichTextPath(id: id, path: nil)
+        let row = try XCTUnwrap(repo.insertIfNew(textItem("plain", createdAt: Date(), hash: "plain")))
+        let id = try XCTUnwrap(row.id)
+        let path = "/tmp/plain.rtf"
+        XCTAssertThrowsError(try repo.attachRichText(id: id, hash: "plain", path: path) {
+            throw CocoaError(.fileWriteNoPermission)
+        })
         XCTAssertNil(try repo.fetchOne(id: id)?.richTextPath)
+        XCTAssertTrue(try repo.attachRichText(id: id, hash: "plain", path: path) {})
+        XCTAssertFalse(try repo.attachRichText(id: id, hash: "plain", path: "/tmp/later.rtf") {
+            XCTFail("Already formatted rows must not write a second file")
+        })
+        try repo.clearFailedRichText(id: id, hash: "other", path: path)
+        XCTAssertEqual(try repo.fetchOne(id: id)?.richTextPath, path)
+        try repo.clearFailedRichText(id: id, hash: "plain", path: path)
+        try repo.updateTextContent(id: id, newContent: "merged", newHash: "merged")
+        XCTAssertFalse(try repo.attachRichText(id: id, hash: "plain", path: path) {
+            XCTFail("Stale formatting must not write a file")
+        })
+        XCTAssertNil(try repo.fetchOne(id: id)?.richTextPath)
+    }
+
+    @MainActor
+    func testQueuedPurgeReadsCurrentPeriodAndRechecksAfterArchiving() throws {
+        let suite = "AppTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ClipboardSettings(defaults: defaults)
+        let repo = try makeRepo()
+        let now = Date()
+        for kind in ClipKind.allCases {
+            _ = try repo.insertIfNew(textItem("old", kind: kind, createdAt: now.addingTimeInterval(-172800),
+                                              hash: kind.rawValue))
+        }
+        settings.textRetention = .day
+        settings.imageRetention = .day
+        settings.fileRetention = .day
+        let policy = ClipboardWriter.Policy(settings)
+        settings.textRetention = .forever
+        settings.imageRetention = .week
+        settings.fileRetention = .forever
+        for kind in ClipKind.allCases {
+            XCTAssertTrue(try policy.purge(repo, kind: kind, now: now).isEmpty)
+        }
+        settings.textRetention = .day
+        let retention = settings.retentionPolicy
+        let removed = try repo.purgeOlderThan(kind: .text, cutoff: now.addingTimeInterval(-86400),
+            archive: { _ in defaults.set(RetentionPeriod.forever.rawValue, forKey: "clip.textRetention") },
+            stillCurrent: { retention.period(for: .text) == .day })
+        XCTAssertTrue(removed.isEmpty)
+        XCTAssertEqual(try repo.usage().unpinned, 3)
+        settings.textRetention = .day
+        XCTAssertEqual(try policy.purge(repo, kind: .text, now: now).map(\.contentHash), ["text"])
     }
 
     func testOrphanSweepDeletesOnlyUnreferencedFiles() throws {

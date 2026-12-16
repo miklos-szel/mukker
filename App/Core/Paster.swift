@@ -196,11 +196,11 @@ final class Paster {
         vDown.flags = .maskCommand
         vUp.flags = .maskCommand
 
-        let pid = target.focusedPID
         guard write.isCurrent(on: .general) else {
             completion(.clipboardChanged)
             return
         }
+        let pid = target.focusedPID
         if let result = Result.validate(expectedChangeCount: write.changeCount,
                                         actualChangeCount: NSPasteboard.general.changeCount,
                                         focusMatches: pid != nil) {

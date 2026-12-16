@@ -27,17 +27,17 @@ final class ClipboardMonitor {
         // A copy in an ignored app may still be pending at the next poll.
         // Remember that change when the user switches away from the app.
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
         ) { [weak self] note in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let count = NSPasteboard.general.changeCount
-                if count != self.activationChangeCount, count != self.lastChangeCount, let previous = self.lastForegroundApp,
-                   ClipboardSettings.shared.ignoredBundleIDs.contains(previous) {
-                    self.excludedChangeCount = count
-                }
-                self.activationChangeCount = count
-                self.lastForegroundApp = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            // Snapshot at notification delivery. A later main-queue read can
+            // already contain a copy made in the newly activated application.
+            let count = NSPasteboard.general.changeCount
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let bundle = app?.bundleIdentifier
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.activated(bundle, at: count) }
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.activated(bundle, at: count) }
             }
         }
         let timer = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in
@@ -49,6 +49,16 @@ final class ClipboardMonitor {
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
         Log.clipboard.info("Clipboard monitor started")
+    }
+
+    private func activated(_ bundle: String?, at count: Int) {
+        guard activationObserver != nil else { return }
+        if count != activationChangeCount, count != lastChangeCount, let previous = lastForegroundApp,
+           ClipboardSettings.shared.ignoredBundleIDs.contains(previous) {
+            excludedChangeCount = count
+        }
+        activationChangeCount = count
+        lastForegroundApp = bundle
     }
 
     func stop() {

@@ -252,14 +252,23 @@ final class ClipboardRepository: Sendable {
         return item
     }
 
-    /// Points a row at its RTF sidecar (or clears it with nil). Used when a re-copy
-    /// brings formatting for a text row that was first stored plain, and to undo
-    /// the reference when writing the file fails.
-    func setRichTextPath(id: Int64, path: String?) throws {
+    /// Reserve the path only for the unchanged, still-plain row. Keep the
+    /// write inside the transaction so a merge cannot race the file creation.
+    func attachRichText(id: Int64, hash: String, path: String, write: () throws -> Void) throws -> Bool {
         try dbQueue.write { db in
-            guard var item = try ClipItem.fetchOne(db, key: id) else { return }
+            guard var item = try ClipItem.fetchOne(db, key: id), item.kind == .text,
+                  item.contentHash == hash, item.richTextPath == nil else { return false }
             item.richTextPath = path
             try item.update(db)
+            try write()
+            return true
+        }
+    }
+
+    func clearFailedRichText(id: Int64, hash: String, path: String) throws {
+        try dbQueue.write { db in
+            try db.execute(sql: "UPDATE clip_items SET richTextPath = NULL WHERE id = ? AND contentHash = ? AND richTextPath = ?",
+                           arguments: [id, hash, path])
         }
     }
 
@@ -319,8 +328,10 @@ final class ClipboardRepository: Sendable {
     /// then fetched in full, so a sweep that deletes nothing never loads any text.
     @discardableResult
     func purgeOlderThan(kind: ClipKind, cutoff: Date,
-                        archive: ([ClipItem]) throws -> Void = { _ in }) throws -> [ClipItem] {
+                        archive: ([ClipItem]) throws -> Void = { _ in },
+                        stillCurrent: () -> Bool = { true }) throws -> [ClipItem] {
         let removed: [ClipItem] = try dbQueue.write { db in
+            guard stillCurrent() else { return [] }
             let rows = try Row.fetchAll(db, ClipItem
                 .select(ClipItem.Columns.id, ClipItem.Columns.createdAt, ClipItem.Columns.lastUsedAt)
                 .filter(ClipItem.Columns.kind == kind.rawValue)
@@ -334,7 +345,9 @@ final class ClipboardRepository: Sendable {
             }
             guard !ids.isEmpty else { return [] }
             let victims = try Self.fetchInChunks(ids: ids, in: db)
+            guard stillCurrent() else { return [] }
             try archive(victims)
+            guard stillCurrent() else { return [] }
             try Self.deleteInChunks(ids: ids, in: db)
             return victims
         }
@@ -382,21 +395,22 @@ final class ClipboardRepository: Sendable {
     }
 
     /// Approximate payload size, excluding the SQLite index and archived exports.
-    func usage() throws -> (count: Int, bytes: Int64) {
-        let summary = try dbQueue.read { db -> (Int, Int64, [String]) in
+    func usage() throws -> (count: Int, bytes: Int64, unpinned: Int) {
+        let summary = try dbQueue.read { db -> (Int, Int64, [String], Int) in
             let count = try ClipItem.fetchCount(db)
             let bytes = try Int64.fetchOne(db, sql: "SELECT SUM(length(CAST(textContent AS BLOB))) FROM clip_items") ?? 0
             let paths = try String.fetchAll(db, sql: """
                 SELECT imagePath FROM clip_items WHERE imagePath IS NOT NULL
                 UNION ALL SELECT richTextPath FROM clip_items WHERE richTextPath IS NOT NULL
                 """)
-            return (count, bytes, paths)
+            let unpinned = try ClipItem.filter(ClipItem.Columns.pinned == false).fetchCount(db)
+            return (count, bytes, paths, unpinned)
         }
         let bytes = summary.2.reduce(summary.1) { sum, path in
             let size = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.fileSizeKey]).fileSize
             return sum + Int64(size ?? 0)
         }
-        return (summary.0, bytes)
+        return (summary.0, bytes, summary.3)
     }
 
     func togglePinned(id: Int64) throws {
