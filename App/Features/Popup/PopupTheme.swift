@@ -13,7 +13,7 @@ enum PopupTheme {
     static let rowSelected = color(light: rgb(0.50, 0.25, 0.90), dark: rgb(0.55, 0.30, 0.95))
     static let rowSelectedBottom = color(light: rgb(0.44, 0.18, 0.84), dark: rgb(0.48, 0.22, 0.88))
     static let primaryText = color(light: white(0.13), dark: white(0.92))
-    static let secondaryText = color(light: white(0.45), dark: white(0.62))
+    static let secondaryText = color(light: white(0.36), dark: white(0.68))
     static let tertiaryText = color(light: white(0.55), dark: white(0.50))
     static let accent = color(light: rgb(0.50, 0.25, 0.90), dark: rgb(0.68, 0.50, 1.0))
     /// Deeper amber in light mode so stars remain legible on white backgrounds.
@@ -26,17 +26,13 @@ enum PopupTheme {
                                             dark: NSColor.white.withAlphaComponent(0.05))
     static let searchBackground = color(light: white(0.88), dark: white(0.12))
 
-    /// Muted gray used for the preview footer (counts + date).
-    static let footerText = color(light: white(0.50), dark: white(0.58))
-
     static let previewBackground = color(light: rgb(0.90, 0.90, 0.91), dark: rgb(0.14, 0.14, 0.15))
     static let previewText = color(light: white(0.40), dark: white(0.65))
 
     // MARK: AppKit colors (for the AppKit-backed search field and RTF preview)
 
     static let searchTextColor = dynamic(light: white(0.13), dark: white(0.92))
-    static let searchPlaceholderColor = dynamic(light: NSColor(calibratedWhite: 0.13, alpha: 0.35),
-                                                dark: NSColor(calibratedWhite: 0.92, alpha: 0.35))
+    static let searchPlaceholderColor = dynamic(light: white(0.36), dark: white(0.68))
     /// Opaque light backdrop the rich-text preview always renders on — rich
     /// clips carry their own (typically dark) text colors, so they stay on a
     /// light card in both appearances (see RichTextView).

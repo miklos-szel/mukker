@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
@@ -73,33 +74,70 @@ internal static class ScreenGrabber
     /// <summary>BitBlt of a virtual-screen rectangle into a top-down 32bpp buffer. The cursor is not captured.</summary>
     public static Grab Capture(Int32Rect r)
     {
-        var screen = Native.GetDC(IntPtr.Zero);
-        var mem = Native.CreateCompatibleDC(screen);
-        var bmi = new Native.BITMAPINFOHEADER
+        using var capturer = new RegionCapturer(r);
+        return capturer.Capture();
+    }
+
+    /// <summary>Reuses the DIB and managed pixel buffer for repeated grabs on the owning thread.</summary>
+    public sealed class RegionCapturer : IDisposable
+    {
+        private readonly Grab _grab;
+        private IntPtr _screen, _mem, _dib, _bits, _old;
+
+        public RegionCapturer(Int32Rect region)
         {
-            biSize = (uint)Marshal.SizeOf<Native.BITMAPINFOHEADER>(),
-            biWidth = r.Width,
-            biHeight = -r.Height, // top-down
-            biPlanes = 1,
-            biBitCount = 32,
-        };
-        var dib = Native.CreateDIBSection(screen, ref bmi, 0, out var bits, IntPtr.Zero, 0);
-        var old = Native.SelectObject(mem, dib);
-        try
+            _grab = new Grab
+            {
+                Pixels = new byte[checked(region.Width * region.Height * 4)],
+                Width = region.Width,
+                Height = region.Height,
+                Bounds = region
+            };
+            try
+            {
+                _screen = Native.GetDC(IntPtr.Zero);
+                if (_screen == IntPtr.Zero) throw new Win32Exception("Could not open the screen device context.");
+                _mem = Native.CreateCompatibleDC(_screen);
+                if (_mem == IntPtr.Zero) throw new Win32Exception("Could not create the capture device context.");
+                var bmi = new Native.BITMAPINFOHEADER
+                {
+                    biSize = (uint)Marshal.SizeOf<Native.BITMAPINFOHEADER>(),
+                    biWidth = region.Width,
+                    biHeight = -region.Height,
+                    biPlanes = 1,
+                    biBitCount = 32,
+                };
+                _dib = Native.CreateDIBSection(_screen, ref bmi, 0, out _bits, IntPtr.Zero, 0);
+                if (_dib == IntPtr.Zero) throw new Win32Exception("Could not create the capture bitmap.");
+                _old = Native.SelectObject(_mem, _dib);
+                if (_old == IntPtr.Zero) throw new Win32Exception("Could not select the capture bitmap.");
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public Grab Capture()
         {
-            Native.BitBlt(mem, 0, 0, r.Width, r.Height, screen, r.X, r.Y, Native.SRCCOPY | Native.CAPTUREBLT);
-            var pixels = new byte[r.Width * r.Height * 4];
-            Marshal.Copy(bits, pixels, 0, pixels.Length);
+            var r = _grab.Bounds;
+            if (!Native.BitBlt(_mem, 0, 0, r.Width, r.Height, _screen, r.X, r.Y, Native.SRCCOPY | Native.CAPTUREBLT))
+                throw new Win32Exception("Could not read the screen pixels.");
+            var pixels = _grab.Pixels;
+            Marshal.Copy(_bits, pixels, 0, pixels.Length);
             // BitBlt leaves alpha undefined (often 0): force opaque.
             for (var i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
-            return new Grab { Pixels = pixels, Width = r.Width, Height = r.Height, Bounds = r };
+            return _grab;
         }
-        finally
+
+        public void Dispose()
         {
-            Native.SelectObject(mem, old);
-            Native.DeleteObject(dib);
-            Native.DeleteDC(mem);
-            Native.ReleaseDC(IntPtr.Zero, screen);
+            if (_old != IntPtr.Zero) Native.SelectObject(_mem, _old);
+            if (_dib != IntPtr.Zero) Native.DeleteObject(_dib);
+            if (_mem != IntPtr.Zero) Native.DeleteDC(_mem);
+            if (_screen != IntPtr.Zero) Native.ReleaseDC(IntPtr.Zero, _screen);
+            _old = _dib = _mem = _screen = IntPtr.Zero;
         }
     }
 }

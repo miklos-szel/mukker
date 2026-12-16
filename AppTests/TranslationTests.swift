@@ -285,6 +285,43 @@ final class TranslationTests: XCTestCase {
         XCTAssertEqual(TranslationOrigin.edited.label, "Edited text")
     }
 
+    @MainActor
+    func testUnavailableSelectionRequiresHistoryApprovalAndCanBeCancelled() {
+        let settings = TranslationSettings(defaults: makeDefaults())
+        let service = TranslationService(settings: settings)
+        service.translate(.unavailable("Reading the selection timed out."), to: .german) {}
+        XCTAssertEqual(service.state, .approval(.history(reason: "Reading the selection timed out.", requested: .german),
+                                                source: "", language: .german, backend: .codex))
+        service.cancel()
+        XCTAssertEqual(service.state, .idle)
+        XCTAssertTrue(service.draft.isEmpty)
+    }
+
+    @MainActor
+    func testFirstSendDisclosesChosenProviderAndCancelLeavesItUnacknowledged() {
+        let defaults = makeDefaults()
+        let settings = TranslationSettings(defaults: defaults)
+        settings.setPath("/bin/sh", for: .claude)
+        settings.backend = .claude
+        let service = TranslationService(settings: settings)
+        service.draft = "Test draft"
+        service.translateDraft(to: .german)
+        guard case let .approval(approval, source, target, backend) = service.state else {
+            return XCTFail("Expected first-send approval")
+        }
+        XCTAssertEqual(source, "Test draft")
+        XCTAssertEqual(target, .german)
+        XCTAssertEqual(backend, .claude)
+        XCTAssertTrue(approval.message(for: backend).contains("Anthropic"))
+        service.cancel()
+        XCTAssertFalse(settings.hasAcknowledgedProvider(.claude))
+
+        settings.acknowledgeProvider(.codex)
+        let reloaded = TranslationSettings(defaults: defaults)
+        XCTAssertTrue(reloaded.hasAcknowledgedProvider(.codex))
+        XCTAssertFalse(reloaded.hasAcknowledgedProvider(.claude))
+    }
+
     // MARK: - Panel size
 
     func testPanelSizeIsClampedToItsRange() {

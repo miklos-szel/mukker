@@ -42,11 +42,11 @@ window to half the screen.
 
 - **Clipboard history** — text (incl. **rich text**/formatting), images, and file lists, with per-kind retention and a max-items cap.
 - **Snippets** — organize reusable text into collections; import `.alfredsnippets` snippet bundles and export/import Mukker's own JSON. Names are capped at 100 characters, and oversized imports are refused before they are unpacked (bundles over 10 MB uncompressed or 5,000 entries, Mukker files over 20 MB).
-- **Fast popup** (⌘E) — a single searchable list of snippets + history; reads from an in-memory cache so it opens instantly. Press the shortcut again to close. History lazy-loads in pages of 50; search spans everything.
+- **Fast popup** (⌘E) — a single searchable list of snippets + history; reads from an in-memory cache so it opens instantly. Press the shortcut again to close. Browse history in pages of 50. Search covers all retained clips, including text beyond the preview.
 - **Fast append** — double-tap ⌘C to merge the new copy onto the previous text item. It follows the same privacy rules as ordinary capture.
 - **Star a clip into snippets** right from the preview — pick a collection (or create one) and name the snippet; the name is prefilled with the clip's first line.
-- **Forever history** *(optional, off by default)* — archives text items as `.txt` files before they're deleted.
-- **Privacy** — ignores configured apps (password managers preloaded) and respects a max clip size. With *Ignore items marked as concealed/sensitive* on (the default) it also skips copies that apps mark as concealed, transient or auto-generated, copies carrying the 1Password app's marker, and copies from the password-manager browser extensions listed in Settings. Copied HTML is stripped of images, scripts and other remote references before it is turned into rich text, so a copy never makes Mukker load anything. **Clear History…** wipes unpinned items on demand.
+- **Forever history** *(optional, off by default)* — archives expired and trimmed text items as `.txt` files. When clearing manually, choose whether to archive first. Previously archived files stay in the folder.
+- **Privacy** — ignores configured apps (password managers preloaded) and respects a max clip size. With *Ignore items marked as concealed/sensitive* on (the default) it also skips copies that apps mark as concealed, transient or auto-generated, copies carrying the 1Password app's marker, and copies from the password-manager browser extensions listed in Settings. Copied HTML is stripped of images, scripts and other remote references before it is turned into rich text, so a copy never makes Mukker load anything. **Clear History…** removes unpinned items from the database.
 - **Screen-relative popup size** (30%–90% of your display) and a **customizable popup appearance** — background color plus a colored bezel with adjustable width.
 
 ### Capture & annotation
@@ -56,6 +56,7 @@ window to half the screen.
 </p>
 
 - **Area** (⌃⇧⌘4), **fullscreen** (⌃⇧⌘3) and **scrolling** (⌃⇧⌘5) capture.
+- **Scrolling capture** shows progress. Press Esc to finish early. The selected height and a 256 MiB limit on the output bitmap determine how many rows fit.
 - **Annotation editor** — arrow, line, rectangle, rounded rectangle, ellipse, text, highlight, blur/pixelate, freehand pen, and numbered counters, with configurable colors, line width and per-tool keys.
 - **Crop, movable base image, wheel zoom**, and a checkerboard surround that exports white.
 - **Copy or save** as PNG/JPEG, with optional 1× downscaling, a configurable destination folder, and auto-close after copy/save.
@@ -106,9 +107,8 @@ window to half the screen.
   Accessibility permission, never with a simulated ⌘C. Native Mac apps (TextEdit,
   Notes, Mail, …) expose their selection, and Safari pages usually do. Chromium-based browsers
   (Chrome, Brave, Edge, …) and Electron apps (VS Code, Slack, …) work too, though the first press
-  in one can take a second or two while it gets ready. Some terminals don't expose a selection,
-  and password fields never do — there the shortcut translates the newest clipboard text instead. So does it without the Accessibility permission, and for apps
-  you excluded from the clipboard history.
+  in one can take a second or two while it gets ready. If permission is missing, the app is
+  excluded, or the selection cannot be read reliably, you choose whether to use clipboard history.
 - **The panel is yours to arrange.** Drag it by its header and resize it by its edges (or set
   the size in **Settings → Translate**); it reopens where you left it, with an optional colored
   border like the clipboard popup's. The original text is editable — type or paste more and press
@@ -118,10 +118,9 @@ window to half the screen.
   tool signed in with your own account: the **Codex CLI** for ChatGPT (`brew install codex`, then
   `codex login`) or the **Claude Code CLI** for Claude. Pick the engine, and optionally a model or
   the tool's path, in **Settings → Translate**.
-- **Only your selection or what is in your history is ever sent**, and only when you press the
-  shortcut — text from ignored apps or marked as concealed never gets there. The text goes to OpenAI or Anthropic
-  through that tool and counts against that plan.
-- Switch it off in Settings and both shortcuts are released back to other apps.
+- **Before the first translation with each provider**, Mukker asks you to confirm sending text to
+  OpenAI or Anthropic through that tool. Requests count against your plan.
+- Switching translation off releases the translation shortcuts for other apps.
 
 ### Dictation
 
@@ -141,8 +140,9 @@ window to half the screen.
 - **Pick the microphone** (with a live level test), the start/stop sounds and the small
   *Listening… / Transcribing…* pill at the bottom of the screen; the menu bar icon turns red while
   recording.
-- The text is pasted and also left on the clipboard and in the history, so it is never lost if the
-  paste lands in the wrong place.
+- Dictation and the clipboard popup check the destination again before pasting. If focus
+  changes, Mukker leaves the text on the clipboard for you to paste manually. A newer copy
+  cancels the pending paste.
 - macOS also acts on the 🌐 key by itself: set **System Settings → Keyboard → Press 🌐 key to →
   Do Nothing** (the Dictation tab has a button for it). fn only exists on Apple keyboards.
 
@@ -209,7 +209,7 @@ Mukker tightens an existing folder at launch). Saved screenshots go wherever you
 existing file. Files are named by date and time without spaces — `scr_2026-11-24_09-41-12.png` —
 and a second save in the same second is numbered (`…_2.png`). Dictation models live
 in `~/Library/Application Support/Mukker/models/` (delete them from **Settings → Dictation**);
-recordings and transcripts are never written anywhere.
+audio stays in memory. Transcripts go to the clipboard and can be saved by clipboard history and Forever History.
 
 Upgrading from a build older than 0.5.0, which stored its data under a different name? **Nothing is
 carried over automatically** — 0.6.0 removed the one-shot migration. The old folder is left

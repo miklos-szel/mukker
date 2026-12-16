@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 
-final class ClipboardRepository {
+final class ClipboardRepository: Sendable {
     private let dbQueue: DatabaseQueue
 
     init(database: AppDatabase = .shared) {
@@ -10,10 +10,170 @@ final class ClipboardRepository {
 
     func recent(limit: Int = 200) throws -> [ClipItem] {
         try dbQueue.read { db in
-            try ClipItem
-                .order(sql: "pinned DESC, COALESCE(lastUsedAt, createdAt) DESC")
-                .limit(limit)
-                .fetchAll(db)
+            try Self.orderedHistory.limit(limit).fetchAll(db)
+        }
+    }
+
+    private static let order = "pinned DESC, COALESCE(lastUsedAt, createdAt) DESC, id DESC"
+
+    private static var orderedHistory: QueryInterfaceRequest<ClipItem> {
+        ClipItem.order(sql: order)
+    }
+
+    // Keep the text byte limit in the SQL projection so loading the resident
+    // cache does not decode and allocate large clips before discarding them.
+    private static let historyColumns = """
+        id, kind,
+        CASE WHEN length(CAST(textContent AS BLOB)) < ? THEN textContent END AS textContent,
+        imagePath, imageWidth, imageHeight, previewText, sourceApp,
+        createdAt, pinned, contentHash, lastUsedAt, richTextPath
+        """
+
+    private static let historyTimestamp = "COALESCE(lastUsedAt, createdAt)"
+    private static let historyCursorColumn = "historyTimestamp"
+
+    struct HistoryCursor: Sendable {
+        let pinned: Bool
+        let id: Int64
+        fileprivate let timestamp: DatabaseValue
+
+        fileprivate init(row: Row) {
+            pinned = row[ClipItem.Columns.pinned.name]
+            id = row[ClipItem.Columns.id.name]
+            timestamp = row[ClipboardRepository.historyCursorColumn]
+        }
+
+        init?(item: ClipItem, storedCursor: HistoryCursor? = nil) {
+            guard let id = item.id else { return nil }
+            self.id = id
+            pinned = item.pinned
+            timestamp = storedCursor?.timestamp ?? (item.lastUsedAt ?? item.createdAt).databaseValue
+        }
+    }
+
+    struct HistoryRow {
+        let item: ClipItem
+        let cursor: HistoryCursor
+
+        fileprivate init(row: Row) throws {
+            item = try ClipItem(row: row)
+            cursor = HistoryCursor(row: row)
+        }
+    }
+
+    struct HistoryPage {
+        let items: [ClipItem]
+        let nextCursor: HistoryCursor?
+        var hasMore: Bool { nextCursor != nil }
+    }
+
+    private static var projectedHistoryColumns: String {
+        historyColumns + ", " + historyTimestamp + " AS " + historyCursorColumn
+    }
+
+    func recentForPopup(limit: Int, inlineBytes: Int) throws -> [HistoryRow] {
+        try dbQueue.read { db in
+            let rows = try Row.fetchCursor(db, Self.orderedHistory
+                .select(sql: Self.projectedHistoryColumns, arguments: [inlineBytes])
+                .limit(limit))
+            var recent: [HistoryRow] = []
+            while let row = try rows.next() {
+                recent.append(try HistoryRow(row: row))
+            }
+            return recent
+        }
+    }
+
+    func textContent(id: Int64) throws -> String? {
+        try dbQueue.read { db in
+            try String.fetchOne(db, ClipItem.select(ClipItem.Columns.textContent).filter(key: id))
+        }
+    }
+
+    static func popupHistoryRequest(pinned: Bool, after: HistoryCursor?, limit: Int, inlineBytes: Int,
+                                    searching: Bool) -> QueryInterfaceRequest<ClipItem> {
+        let projection = searching ? projectedHistoryColumns + ", textContent AS searchText" : projectedHistoryColumns
+        var history = orderedHistory
+            .select(sql: projection, arguments: [inlineBytes])
+            .filter(ClipItem.Columns.pinned == (pinned ? 1 : 0))
+            .limit(limit)
+        if let after, after.pinned == pinned {
+            // The scalar timestamp bound lets SQLite seek into the expression
+            // index. The tuple comparison also orders rows sharing that date.
+            history = history.filter(sql: """
+                \(historyTimestamp) <= ? AND (\(historyTimestamp), id) < (?, ?)
+                """, arguments: [after.timestamp, after.timestamp, after.id])
+        }
+        return history
+    }
+
+    /// Browses or searches retained history with an observed cursor in display order.
+    func popupPage(query: String, after cursor: HistoryCursor?, limit: Int,
+                   inlineBytes: Int) async throws -> HistoryPage {
+        try Task.checkCancellation()
+        // Swift's lowercased substring semantics match the resident cache's
+        // historical behavior, including Unicode. Yield the DB queue between
+        // search batches so writes can proceed.
+        let needle = query.lowercased()
+        let searching = !needle.isEmpty
+        let target = searching ? limit : limit + 1
+        var matches: [HistoryRow] = []
+        var seen = Set(cursor.map { [$0.id] } ?? [])
+        var after = cursor
+        while matches.count < target {
+            try Task.checkCancellation()
+            let start = after
+            let remaining = target - matches.count
+            let previouslyMatched = seen
+            let batch = try await dbQueue.read { db in
+                try Self.scanHistory(in: db, needle: needle, after: start,
+                                     limit: searching ? 32 : target, remaining: remaining,
+                                     inlineBytes: inlineBytes, excluding: previouslyMatched)
+            }
+            matches.append(contentsOf: batch.matches)
+            guard let continuation = batch.continuation else { break }
+            after = continuation
+            seen.formUnion(batch.matches.map(\.cursor.id))
+        }
+        let page = matches.prefix(limit)
+        let hasMore = searching ? matches.count == limit : matches.count > limit
+        return HistoryPage(items: page.map(\.item), nextCursor: hasMore ? page.last?.cursor : nil)
+    }
+
+    private static func scanHistory(in db: Database, needle: String, after: HistoryCursor?,
+                                    limit: Int, remaining: Int, inlineBytes: Int,
+                                    excluding seen: Set<Int64>) throws -> (matches: [HistoryRow], continuation: HistoryCursor?) {
+        var scanned = 0
+        var matches: [HistoryRow] = []
+        func contains(_ text: String?) -> Bool {
+            text?.lowercased().contains(needle) == true
+        }
+        // Keep the equality on pinned in each query so the timestamp bound
+        // remains indexable as the scan crosses into the unpinned partition.
+        for pinned in after?.pinned == false ? [false] : [true, false] {
+            let rows = try Row.fetchCursor(db, popupHistoryRequest(pinned: pinned, after: after,
+                limit: limit - scanned, inlineBytes: inlineBytes, searching: !needle.isEmpty))
+            while let row = try rows.next() {
+                scanned += 1
+                let cursor = HistoryCursor(row: row)
+                if !seen.contains(cursor.id),
+                   needle.isEmpty || contains(row[ClipItem.Columns.previewText.name])
+                    || contains(row[ClipItem.Columns.sourceApp.name]) || contains(row["searchText"]) {
+                    matches.append(try HistoryRow(row: row))
+                }
+                if matches.count == remaining || scanned == limit { return (matches, cursor) }
+            }
+        }
+        return (matches, nil)
+    }
+
+    /// Translation must see the latest text even when the resident cache
+    /// is filled with pinned items or newer images.
+    func newestText() throws -> ClipItem? {
+        try dbQueue.read { db in
+            try ClipItem.filter(ClipItem.Columns.kind == ClipKind.text.rawValue)
+                .order(sql: "COALESCE(lastUsedAt, createdAt) DESC, id DESC")
+                .fetchOne(db)
         }
     }
 
@@ -39,33 +199,76 @@ final class ClipboardRepository {
         }
     }
 
+    private static func rewrite(_ item: inout ClipItem, text: String, hash: String, in db: Database) throws {
+        item.textContent = text
+        item.contentHash = hash
+        item.previewText = String(text.prefix(200))
+        item.lastUsedAt = Date()
+        item.richTextPath = nil // The formatting belongs to the old text.
+        try item.update(db)
+    }
+
     func updateTextContent(id: Int64, newContent: String, newHash: String) throws {
-        // The stored RTF (if any) matched the old plain text; after a content
-        // rewrite it would paste stale formatting, so drop it.
         let oldRTFPath: String? = try dbQueue.write { db in
             guard var item = try ClipItem.fetchOne(db, key: id) else { return nil }
             let oldPath = item.richTextPath
-            item.textContent = newContent
-            item.contentHash = newHash
-            item.previewText = String(newContent.prefix(200))
-            item.lastUsedAt = Date()
-            item.richTextPath = nil
-            try item.update(db)
+            try Self.rewrite(&item, text: newContent, hash: newHash, in: db)
             return oldPath
         }
-        if let path = oldRTFPath {
-            try? FileManager.default.removeItem(atPath: path)
+        if let path = oldRTFPath { try? FileManager.default.removeItem(atPath: path) }
+    }
+
+    /// The cache is only a proposal. A purge, edit or newer copy may have
+    /// committed before its cache notification reaches the main run loop.
+    func mergeText(target: ClipItem, fragment: ClipItem, merged: String, hash: String) throws -> ClipItem? {
+        let result = try dbQueue.write { db -> (ClipItem, [String])? in
+            let rows = try ClipItem.filter(ClipItem.Columns.kind == ClipKind.text.rawValue)
+                .order(sql: "COALESCE(lastUsedAt, createdAt) DESC, id DESC").limit(2).fetchAll(db)
+            guard rows.count == 2, let fragmentID = fragment.id,
+                  rows[0].id == fragmentID, rows[0].contentHash == fragment.contentHash,
+                  rows[0].pinned == fragment.pinned, rows[1].id == target.id,
+                  rows[1].contentHash == target.contentHash, rows[1].pinned == target.pinned else { return nil }
+
+            var stalePaths = [String]()
+            var result = rows[1]
+            if var existing = try ClipItem.filter(ClipItem.Columns.contentHash == hash).fetchOne(db),
+               existing.id != target.id {
+                guard existing.id != fragmentID else { return nil }
+                existing.lastUsedAt = Date()
+                try existing.update(db)
+                result = existing
+            } else {
+                if let path = result.richTextPath { stalePaths.append(path) }
+                try Self.rewrite(&result, text: merged, hash: hash, in: db)
+            }
+            if !fragment.pinned {
+                try ClipItem.deleteOne(db, key: fragmentID)
+                stalePaths += rows[0].sidecarPaths
+            }
+            return (result, stalePaths)
+        }
+        guard let (item, paths) = result else { return nil }
+        for path in paths { try? FileManager.default.removeItem(atPath: path) }
+        return item
+    }
+
+    /// Reserve the path only for the unchanged, still-plain row. Keep the
+    /// write inside the transaction so a merge cannot race the file creation.
+    func attachRichText(id: Int64, hash: String, path: String, write: () throws -> Void) throws -> Bool {
+        try dbQueue.write { db in
+            guard var item = try ClipItem.fetchOne(db, key: id), item.kind == .text,
+                  item.contentHash == hash, item.richTextPath == nil else { return false }
+            item.richTextPath = path
+            try item.update(db)
+            try write()
+            return true
         }
     }
 
-    /// Points a row at its RTF sidecar (or clears it with nil). Used when a re-copy
-    /// brings formatting for a text row that was first stored plain, and to undo
-    /// the reference when writing the file fails.
-    func setRichTextPath(id: Int64, path: String?) throws {
+    func clearFailedRichText(id: Int64, hash: String, path: String) throws {
         try dbQueue.write { db in
-            guard var item = try ClipItem.fetchOne(db, key: id) else { return }
-            item.richTextPath = path
-            try item.update(db)
+            try db.execute(sql: "UPDATE clip_items SET richTextPath = NULL WHERE id = ? AND contentHash = ? AND richTextPath = ?",
+                           arguments: [id, hash, path])
         }
     }
 
@@ -117,15 +320,18 @@ final class ClipboardRepository {
     }
 
     /// Delete unpinned rows of `kind` whose effective timestamp predates `cutoff`.
-    /// Returns the deleted items so the caller can remove on-disk images and/or
-    /// archive their text. (Dates are filtered in Swift on decoded values — GRDB
+    /// Archive before deleting, and remove sidecars only after commit.
+    /// (Dates are filtered in Swift on decoded values — GRDB
     /// stores `Date` as text, so a numeric SQL comparison would not work reliably.)
     ///
     /// Victims are picked from just `id`/`createdAt`/`lastUsedAt`; only they are
     /// then fetched in full, so a sweep that deletes nothing never loads any text.
     @discardableResult
-    func purgeOlderThan(kind: ClipKind, cutoff: Date) throws -> [ClipItem] {
+    func purgeOlderThan(kind: ClipKind, cutoff: Date,
+                        archive: ([ClipItem]) throws -> Void = { _ in },
+                        stillCurrent: () -> Bool = { true }) throws -> [ClipItem] {
         let removed: [ClipItem] = try dbQueue.write { db in
+            guard stillCurrent() else { return [] }
             let rows = try Row.fetchAll(db, ClipItem
                 .select(ClipItem.Columns.id, ClipItem.Columns.createdAt, ClipItem.Columns.lastUsedAt)
                 .filter(ClipItem.Columns.kind == kind.rawValue)
@@ -138,7 +344,12 @@ final class ClipboardRepository {
                 return row[ClipItem.Columns.id.name]
             }
             guard !ids.isEmpty else { return [] }
-            return try Self.fetchAndDelete(ids: ids, in: db)
+            let victims = try Self.fetchInChunks(ids: ids, in: db)
+            guard stillCurrent() else { return [] }
+            try archive(victims)
+            guard stillCurrent() else { return [] }
+            try Self.deleteInChunks(ids: ids, in: db)
+            return victims
         }
         removeSidecarFiles(of: removed)
         return removed
@@ -166,17 +377,40 @@ final class ClipboardRepository {
         if let deleted { removeSidecarFiles(of: [deleted]) }
     }
 
-    /// Deletes every unpinned item. Returns the deleted items (so callers can
-    /// archive their text).
-    @discardableResult
-    func clearAll() throws -> [ClipItem] {
-        let victims: [ClipItem] = try dbQueue.write { db in
-            let items = try ClipItem.filter(ClipItem.Columns.pinned == false).fetchAll(db)
-            try Self.deleteInChunks(ids: items.compactMap(\.id), in: db)
-            return items
+    /// Inspect each row without retaining every text body. A failed
+    /// export rolls back the deletion and leaves all sidecars intact.
+    func clearHistory(archive: ((ClipItem) throws -> Void)?) throws {
+        let files = try dbQueue.write { db -> [String] in
+            let unpinned = ClipItem.filter(ClipItem.Columns.pinned == false)
+            var files = [String]()
+            let cursor = try unpinned.fetchCursor(db)
+            while let item = try cursor.next() {
+                try archive?(item)
+                files.append(contentsOf: item.sidecarPaths)
+            }
+            try unpinned.deleteAll(db)
+            return files
         }
-        removeSidecarFiles(of: victims)
-        return victims
+        for path in files { try? FileManager.default.removeItem(atPath: path) }
+    }
+
+    /// Approximate payload size, excluding the SQLite index and archived exports.
+    func usage() throws -> (count: Int, bytes: Int64, unpinned: Int) {
+        let summary = try dbQueue.read { db -> (Int, Int64, [String], Int) in
+            let count = try ClipItem.fetchCount(db)
+            let bytes = try Int64.fetchOne(db, sql: "SELECT SUM(length(CAST(textContent AS BLOB))) FROM clip_items") ?? 0
+            let paths = try String.fetchAll(db, sql: """
+                SELECT imagePath FROM clip_items WHERE imagePath IS NOT NULL
+                UNION ALL SELECT richTextPath FROM clip_items WHERE richTextPath IS NOT NULL
+                """)
+            let unpinned = try ClipItem.filter(ClipItem.Columns.pinned == false).fetchCount(db)
+            return (count, bytes, paths, unpinned)
+        }
+        let bytes = summary.2.reduce(summary.1) { sum, path in
+            let size = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.fileSizeKey]).fileSize
+            return sum + Int64(size ?? 0)
+        }
+        return (summary.0, bytes, summary.3)
     }
 
     func togglePinned(id: Int64) throws {
@@ -189,9 +423,10 @@ final class ClipboardRepository {
 
     /// Limit history size by deleting the least-recently-used unpinned items above
     /// `maxItems` (same effective order as `recent`, so the visible top of history
-    /// is never trimmed). Returns the deleted items so callers can archive them.
+    /// is never trimmed).
     @discardableResult
-    func trim(to maxItems: Int) throws -> [ClipItem] {
+    func trim(to maxItems: Int, archive: ([ClipItem]) throws -> Void = { _ in },
+              stillCurrent: () -> Bool = { true }) throws -> [ClipItem] {
         let victims: [ClipItem] = try dbQueue.write { db in
             let count = try ClipItem.filter(ClipItem.Columns.pinned == false).fetchCount(db)
             let excess = count - maxItems
@@ -201,6 +436,9 @@ final class ClipboardRepository {
                 .order(sql: "COALESCE(lastUsedAt, createdAt) ASC")
                 .limit(excess)
                 .fetchAll(db)
+            guard stillCurrent() else { return [] }
+            try archive(victims)
+            guard stillCurrent() else { return [] }
             try Self.deleteInChunks(ids: victims.compactMap(\.id), in: db)
             return victims
         }
@@ -210,13 +448,12 @@ final class ClipboardRepository {
 
     private static let idChunkSize = 500
 
-    private static func fetchAndDelete(ids: [Int64], in db: Database) throws -> [ClipItem] {
+    private static func fetchInChunks(ids: [Int64], in db: Database) throws -> [ClipItem] {
         var victims: [ClipItem] = []
         victims.reserveCapacity(ids.count)
         for start in stride(from: 0, to: ids.count, by: idChunkSize) {
             let chunk = Array(ids[start..<min(start + idChunkSize, ids.count)])
             victims.append(contentsOf: try ClipItem.fetchAll(db, keys: chunk))
-            try ClipItem.deleteAll(db, keys: chunk)
         }
         return victims
     }

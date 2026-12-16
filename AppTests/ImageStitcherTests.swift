@@ -62,6 +62,27 @@ final class ImageStitcherTests: XCTestCase {
         XCTAssertEqual(stacked?.height, 60)
     }
 
+    func testScrollHeightUsesTheSmallerHeightAndByteLimits() {
+        XCTAssertEqual(ImageStitcher.heightLimit(width: 100, requestedHeight: 1_000), 1_000)
+        XCTAssertEqual(ImageStitcher.heightLimit(width: 4_096, requestedHeight: 100_000), 16_384)
+        XCTAssertEqual(ImageStitcher.heightLimit(width: 0, requestedHeight: 100_000), 0)
+        XCTAssertEqual(ImageStitcher.heightLimit(width: Int.max, requestedHeight: Int.max), 0)
+    }
+
+    func testInitialAndFinalStripsStopAtTheHeightLimit() throws {
+        let frame = rowGradient(width: 8, height: 100)
+        let first = ImageStitcher.rowsToAppend(100, currentHeight: 0, heightLimit: 80)
+        XCTAssertEqual(first, 80)
+        let initial = try XCTUnwrap(ImageStitcher.copyRows(0..<first, from: frame))
+        XCTAssertEqual(ImageStitcher.rowSignatures(initial), Array(ImageStitcher.rowSignatures(frame).prefix(80)))
+
+        let final = ImageStitcher.rowsToAppend(30, currentHeight: 93, heightLimit: 100)
+        XCTAssertEqual(final, 7)
+        let tail = try XCTUnwrap(ImageStitcher.copyRows(70..<(70 + final), from: frame))
+        XCTAssertEqual(ImageStitcher.rowSignatures(tail), Array(ImageStitcher.rowSignatures(frame)[70..<77]))
+        XCTAssertEqual(ImageStitcher.rowsToAppend(30, currentHeight: 100, heightLimit: 100), 0)
+    }
+
     func testUniformBottomWithNoiseDoesNotFalseMatchSingleRow() {
         // Simulates page bottom: 200 rows where the last 20 rows and the top row
         // share the same uniform margin luminance, and a tiny cursor blink changes

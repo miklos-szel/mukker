@@ -43,7 +43,7 @@ final class PopupViewModelTests: XCTestCase {
         XCTAssertEqual(vm.selectedId, vm.results.first?.id)
     }
 
-    func testQueryFiltersSnippetsByTitleAndClipsByContent() throws {
+    func testQueryFiltersSnippetsByTitleAndClipsByContent() async throws {
         let (vm, _) = try makeViewModel()
         vm.query = "select"
         // Snippet matched by NAME ("select_helper"); the "other" snippet (content has none) excluded.
@@ -51,6 +51,7 @@ final class PopupViewModelTests: XCTestCase {
         if case .snippet(let s) = vm.snippetResults.first { XCTAssertEqual(s.name, "select_helper") }
         else { XCTFail("Expected select_helper snippet") }
         // Clip matched by content.
+        await vm.waitForClipPage()
         XCTAssertEqual(vm.clipResults.count, 1)
     }
 
@@ -81,12 +82,14 @@ final class PopupViewModelTests: XCTestCase {
         XCTAssertTrue(closed)
     }
 
-    func testHistoryPagingAndSearchAcrossAll() throws {
+    func testHistoryPagingAndSearchAcrossAll() async throws {
         let db = try AppDatabase(inMemory: true)
         let clipRepo = ClipboardRepository(database: db)
         let base = Date(timeIntervalSince1970: 1_000_000)
-        for i in 0..<120 {
-            _ = try clipRepo.insertIfNew(ClipItem(id: nil, kind: .text, textContent: "row \(i) needle\(i)",
+        let largeClip = String(repeating: "large clip ", count: 400) + "unique Straße"
+        for i in 0..<560 {
+            let content = i == 0 ? largeClip : "row \(i) needle\(i)"
+            _ = try clipRepo.insertIfNew(ClipItem(id: nil, kind: .text, textContent: content,
                                                   imagePath: nil, imageWidth: nil, imageHeight: nil,
                                                   previewText: "row \(i)", sourceApp: nil,
                                                   createdAt: base.addingTimeInterval(Double(i)),
@@ -107,14 +110,65 @@ final class PopupViewModelTests: XCTestCase {
         vm.loadMoreClips()
         XCTAssertEqual(vm.clipResults.count, 100)
 
-        // Search reaches an old item outside the initial window.
-        vm.query = "needle0"
+        for _ in 0..<10 {
+            vm.loadMoreClips()
+            await vm.waitForClipPage()
+        }
+        XCTAssertEqual(vm.clipResults.count, 560)
+        XCTAssertEqual(Set(vm.clipResults.map(\.id)).count, 560)
+        XCTAssertFalse(vm.hasMoreClips)
+        XCTAssertFalse(clipCache.items.contains { $0.previewText == "row 0" })
+
+        vm.query = "row"
+        await vm.waitForClipPage()
+        XCTAssertEqual(vm.clipResults.count, 50)
+        XCTAssertTrue(vm.hasMoreClips)
+        vm.loadMoreClips()
+        await vm.waitForClipPage()
+        XCTAssertEqual(vm.clipResults.count, 100)
+        XCTAssertEqual(Set(vm.clipResults.map(\.id)).count, 100)
+
+        // Search matches text beyond the preview of a clip outside the resident cache.
+        vm.query = "UNIQUE STRAßE"
+        XCTAssertTrue(vm.clipResults.isEmpty, "Rows from the previous query are cleared immediately")
+        await vm.waitForClipPage()
         XCTAssertEqual(vm.clipResults.count, 1)
         if case .clip(let item)? = vm.clipResults.first {
-            XCTAssertEqual(item.textContent, "row 0 needle0")
+            XCTAssertEqual(item.previewText, "row 0")
+            XCTAssertNil(item.textContent)
+            XCTAssertEqual(vm.selectedPreview?.text, largeClip)
         } else {
             XCTFail("Expected the matching clip")
         }
+        vm.query = "unique strasse"
+        await vm.waitForClipPage()
+        XCTAssertTrue(vm.results.isEmpty, "Search preserves lowercased substring semantics")
+    }
+
+    func testRapidQueryChangesDiscardStaleSearchAndSelection() async throws {
+        let (vm, _) = try makeViewModel()
+        vm.reset()
+        let staleRow = try XCTUnwrap(vm.clipResults.first {
+            if case .clip(let item) = $0 { return item.textContent == "select from t" }
+            return false
+        })
+        vm.select(staleRow)
+        vm.query = "select"
+        vm.query = "unrelated"
+        XCTAssertNil(vm.selectedResult)
+        var closed = false
+        vm.onRequestClose = { closed = true }
+        vm.activate(staleRow)
+        XCTAssertFalse(closed)
+        await vm.waitForClipPage()
+        XCTAssertEqual(vm.clipResults.count, 1)
+        XCTAssertEqual(vm.selectedPreview?.text, "unrelated")
+
+        vm.query = "select"
+        vm.isPanelVisible = false
+        await vm.waitForClipPage()
+        XCTAssertFalse(vm.isLoadingClips)
+        XCTAssertTrue(vm.clipResults.isEmpty)
     }
 
     func testResetRebuildsResultsOnce() throws {

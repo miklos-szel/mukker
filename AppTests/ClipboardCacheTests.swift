@@ -17,6 +17,25 @@ final class ClipboardCacheTests: XCTestCase {
                  sourceApp: app, createdAt: Date(), pinned: false, contentHash: hash, lastUsedAt: nil)
     }
 
+    func testLateFormattingPreservesNewerStateAndRejectsMergedContent() throws {
+        let (cache, _) = try makeCache()
+        var original = textItem("plain", hash: "old").withID(1)
+        cache.insertNew(original)
+        cache.togglePinned(id: 1)
+        cache.bumpLastUsed(id: 1)
+        var expected = try XCTUnwrap(cache.items.first)
+        expected.richTextPath = "/tmp/old.rtf"
+        cache.attachRichText(id: 1, hash: "old", path: "/tmp/old.rtf")
+        XCTAssertEqual(cache.items.first, expected)
+
+        let merged = textItem("merged", hash: "new").withID(1)
+        cache.update(merged)
+        cache.attachRichText(id: 1, hash: "old", path: "/tmp/old.rtf")
+        original.richTextPath = "/tmp/old.rtf"
+        cache.refreshDuplicate(original, moveToTop: true)
+        XCTAssertEqual(cache.items.first, merged)
+    }
+
     func testFilterMatchesContentPreviewAndApp() throws {
         let (cache, repo) = try makeCache()
         let a = try XCTUnwrap(try repo.insertIfNew(textItem("hello world", app: "com.apple.Notes", hash: "h1")))
@@ -58,6 +77,30 @@ final class ClipboardCacheTests: XCTestCase {
         let cached = try XCTUnwrap(cache.items.first { $0.id == inserted.id })
         XCTAssertNil(cached.textContent, "Large text should be stripped from the cache")
         XCTAssertEqual(cache.fullText(for: cached), big, "Full text should be fetchable from the repo")
+    }
+
+    func testHistoryProjectionUsesUTF8ByteThreshold() throws {
+        let (cache, repo) = try makeCache()
+        let atLimit = String(repeating: "é", count: cache.textInlineThreshold / 2)
+        let underLimit = String(atLimit.dropLast()) + "a"
+        let at = try XCTUnwrap(try repo.insertIfNew(textItem(atLimit, hash: "at")))
+        let under = try XCTUnwrap(try repo.insertIfNew(textItem(underLimit, hash: "under")))
+        cache.loadAll()
+        XCTAssertNil(cache.items.first { $0.id == at.id }?.textContent)
+        XCTAssertEqual(cache.items.first { $0.id == under.id }?.textContent, underLimit)
+    }
+
+    func testProjectedCacheLoadPerformance() throws {
+        let (cache, repo) = try makeCache()
+        let text = String(repeating: "large clip ", count: 6_000)
+        for index in 0..<cache.maxResident {
+            _ = try repo.insertIfNew(textItem(text, hash: "large-\(index)"))
+        }
+        measure {
+            cache.loadAll()
+        }
+        XCTAssertEqual(cache.items.count, cache.maxResident)
+        XCTAssertTrue(cache.items.allSatisfy { $0.textContent == nil })
     }
 
     func testInsertNewIsNewestFirst() throws {

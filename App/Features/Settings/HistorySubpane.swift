@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// The History sections of the Clipboard pane: what is kept and for how long,
@@ -6,6 +7,10 @@ struct HistorySubpane: View {
     @ObservedObject private var settings = ClipboardSettings.shared
     @State private var showClearConfirm = false
     @State private var clearError: String?
+    @State private var clearing = false
+    @State private var usage: String?
+    @State private var unpinnedCount = 0
+    @State private var usageRequest = UUID()
 
     static let maxItemsRange = 50...10_000
 
@@ -50,14 +55,33 @@ struct HistorySubpane: View {
                 Text("Highlight search matches in preview")
                 Text("Highlights the text you're searching for inside the history preview.")
             }
-            Button("Clear History…", role: .destructive) {
+            LabeledContent("History size", value: usage ?? "Calculating…")
+                .help("Text, file lists, images and formatting. Excludes archived files and database overhead.")
+                .onAppear(perform: refreshUsage)
+                .onReceive(ClipboardCache.shared.objectWillChange.debounce(for: .seconds(1), scheduler: RunLoop.main)) {
+                    refreshUsage()
+                }
+            if unpinnedCount > settings.maxHistoryItems {
+                Text("History exceeds the item limit. If cleanup does not finish, check the archive folder and available space.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button(clearing ? "Clearing…" : "Clear History…", role: .destructive) {
                 showClearConfirm = true
             }
+            .disabled(clearing)
             .confirmationDialog("Clear clipboard history?",
                                 isPresented: $showClearConfirm) {
-                Button("Clear Unpinned Items", role: .destructive, action: clearHistory)
+                if settings.foreverHistoryEnabled {
+                    Button("Archive Text and Clear", role: .destructive) { clearHistory(archive: true) }
+                }
+                Button(settings.foreverHistoryEnabled ? "Clear Without Archiving" : "Clear Unpinned Items",
+                       role: .destructive) { clearHistory(archive: false) }
+                Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Removes all unpinned items from the clipboard history. Pinned items are kept.")
+                Text(settings.foreverHistoryEnabled
+                     ? "Remove all unpinned items? Archiving saves plain text files in \(settings.foreverHistoryDirectory). Pinned items and existing archives stay."
+                     : "Remove all unpinned items? Pinned items and existing archives stay.")
             }
             .alert("Couldn't clear the history",
                    isPresented: Binding(get: { clearError != nil },
@@ -78,15 +102,46 @@ struct HistorySubpane: View {
             })
     }
 
-    private func clearHistory() {
-        do {
-            let removed = try ClipboardRepository().clearAll()
-            // Honor the forever-history promise even for an explicit clear.
-            ForeverHistoryArchive.archive(removed)
-            ClipboardCache.shared.loadAll()
-        } catch {
-            Log.clipboard.error("Clear history failed: \(error.localizedDescription)")
-            clearError = error.localizedDescription
+    private func refreshUsage() {
+        let request = UUID()
+        usageRequest = request
+        DispatchQueue.global(qos: .utility).async {
+            let info = try? ClipboardRepository().usage()
+            ClipboardWriter.publish {
+                guard usageRequest == request else { return }
+                unpinnedCount = info?.unpinned ?? 0
+                if let info {
+                    let size = ByteCountFormatter.string(fromByteCount: info.bytes, countStyle: .file)
+                    usage = "\(info.count.formatted()) \(info.count == 1 ? "item" : "items") · \(size)"
+                } else {
+                    usage = "Unavailable"
+                }
+            }
+        }
+    }
+
+    private func clearHistory(archive: Bool) {
+        clearing = true
+        // A pending eligible copy belongs to this clear. Queue its write first
+        // so an archive failure leaves it in history along with the other rows.
+        ClipboardMonitor.shared.pollNow()
+        let directory = archive ? settings.foreverHistoryDirectory : nil
+        ClipboardWriter.queue.async {
+            do {
+                try ClipboardRepository().clearHistory { item in
+                    if let directory { try ForeverHistoryArchive.write(item, directory: directory) }
+                }
+                ClipboardWriter.publish {
+                    ClipboardCache.shared.loadAll()
+                    refreshUsage()
+                    clearing = false
+                }
+            } catch {
+                ClipboardWriter.publish {
+                    clearError = error.localizedDescription
+                    clearing = false
+                }
+            }
         }
     }
 }

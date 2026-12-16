@@ -116,6 +116,7 @@ final class TranslationPanelController {
     private var panel: TranslationPanel?
     private var debounce = RequestDebounce()
     private var observers: [AnyCancellable] = []
+    private var previousApp: NSRunningApplication?
     /// Set while we move the panel ourselves, so only the user's drags are
     /// remembered as its position.
     private var isPlacing = false
@@ -170,9 +171,14 @@ final class TranslationPanelController {
                 return
             }
         }
-        let read = service.readSelection()
-        present()
-        service.translate(read, to: language)
+        let source = NSWorkspace.shared.frontmostApplication
+        previousApp = source?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : source
+        let read = SelectedTextReader.shared.read()
+        if case .waking = read { present(activate: false) }
+        service.translate(read, to: language) { [weak self] in
+            let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            self?.present(activate: foreground != nil && foreground == source?.processIdentifier)
+        }
     }
 
     /// Esc: closes, unless the source field holds untranslated edits — those
@@ -192,26 +198,32 @@ final class TranslationPanelController {
         panel.orderOut(nil)
         // Hand focus back to the app the user was in, so the translation can
         // be pasted straight away instead of into a windowless accessory app.
-        if NSApp.isActive { ActiveAppTracker.shared.reactivate() }
+        if NSApp.isActive { previousApp?.activate() }
+        previousApp = nil
         Log.translate.info("translate panel closed")
     }
 
-    private func present() {
+    private func present(activate: Bool = true) {
         if panel == nil { makePanel() }
         guard let panel else { return }
         if !panel.isVisible {
-            // Before activating, or we would record ourselves as the target.
-            ActiveAppTracker.shared.captureFrontmost()
             place(panel)
         }
         panel.level = .floating
+        guard activate else {
+            panel.orderFrontRegardless()
+            return
+        }
         // Same order as the popup: put the panel up and key first, then ask to
         // activate. The panel is non-activating, so it takes key focus on its
         // own and nothing here depends on the activation being granted.
+        let sourcePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate()
         DispatchQueue.main.async { [weak panel] in
-            guard let panel, panel.isVisible, !panel.isKeyWindow else { return }
+            let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            guard let panel, panel.isVisible, !panel.isKeyWindow,
+                  foreground == ProcessInfo.processInfo.processIdentifier || foreground == sourcePID else { return }
             panel.makeKeyAndOrderFront(nil)
         }
     }

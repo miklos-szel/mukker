@@ -13,7 +13,6 @@ final class RetentionTriggerTests: XCTestCase {
         let before = ClipboardRetentionService.RetentionSnapshot(settings)
         settings.popupSizePercent = 0.8
         settings.highlightSearchMatches.toggle()
-        settings.maxHistoryItems = 42
         XCTAssertEqual(ClipboardRetentionService.RetentionSnapshot(settings), before)
     }
 
@@ -21,6 +20,7 @@ final class RetentionTriggerTests: XCTestCase {
         let settings = makeSettings()
         var last = ClipboardRetentionService.RetentionSnapshot(settings)
         let changes: [() -> Void] = [
+            { settings.maxHistoryItems = 50 },
             { settings.textRetention = .day },
             { settings.imageRetention = .week },
             { settings.fileRetention = .year },

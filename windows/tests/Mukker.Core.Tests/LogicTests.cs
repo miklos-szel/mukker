@@ -181,10 +181,13 @@ public class TranslationTests
         Assert.Equal("sonnet", args[^1]);
     }
 
+    // Use native separators throughout the mock filesystem, including the root.
+    private static readonly string AppData = Path.GetFullPath("/appdata");
+
     private static CliLocator Locator(Dictionary<string, string> files) => new(
         fileExists: files.ContainsKey,
         readFile: p => files.TryGetValue(p, out var v) ? v : null,
-        env: new Dictionary<string, string?> { ["USERPROFILE"] = "/home", ["APPDATA"] = "/appdata", ["LOCALAPPDATA"] = "/local", ["PATH"] = "/bin" });
+        env: new Dictionary<string, string?> { ["USERPROFILE"] = "/home", ["APPDATA"] = AppData, ["LOCALAPPDATA"] = "/local", ["PATH"] = "/bin" });
 
     [Fact]
     public void OverrideThatDoesNotExistIsNotFound()
@@ -197,8 +200,8 @@ public class TranslationTests
     [Fact]
     public void NpmShimIsUnwrappedToNode()
     {
-        var shim = Path.Combine("/appdata", "npm", "codex.cmd");
-        var node = Path.Combine("/appdata", "npm", "node.exe");
+        var shim = Path.Combine(AppData, "npm", "codex.cmd");
+        var node = Path.Combine(AppData, "npm", "node.exe");
         var loc = Locator(new()
         {
             [shim] = "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
@@ -323,6 +326,25 @@ public class CaptureTests
         var sig = ImageStitcher.RowSignatures(bgra, 2, 2, 8, step: 1);
         Assert.Equal(76, sig[0][0]);
         Assert.Equal(0, sig[1][1]);
+    }
+
+    [Theory]
+    [InlineData(100, 1_000, 1_000)]
+    [InlineData(4_096, 100_000, 16_384)]
+    [InlineData(0, 100_000, 0)]
+    [InlineData(int.MaxValue, int.MaxValue, 0)]
+    public void ScrollHeightUsesTheSmallerHeightAndByteLimits(int width, int requestedHeight, int limit)
+    {
+        Assert.Equal(limit, ImageStitcher.HeightLimit(width, requestedHeight));
+    }
+
+    [Theory]
+    [InlineData(100, 0, 80, 80)]
+    [InlineData(30, 93, 100, 7)]
+    [InlineData(30, 100, 100, 0)]
+    public void InitialAndFinalStripsStopAtTheHeightLimit(int newRows, int height, int limit, int retainedRows)
+    {
+        Assert.Equal(retainedRows, ImageStitcher.RowsToAppend(newRows, height, limit));
     }
 }
 

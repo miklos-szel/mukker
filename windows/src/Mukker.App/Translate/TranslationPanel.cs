@@ -245,12 +245,27 @@ internal sealed class TranslationPanel : Window
             button.FontWeight = current ? FontWeights.Bold : FontWeights.Normal;
             button.ToolTip = current ? $"Translate to {language.Label()} again (Ctrl+Enter)" : $"Translate to {language.Label()}";
         }
-        _sourceBox.Visibility = state is PanelState.Reading ? Visibility.Collapsed : Visibility.Visible;
+        _sourceBox.Visibility = state is PanelState.Reading or PanelState.LoadingHistory or PanelState.HistoryApproval
+            ? Visibility.Collapsed : Visibility.Visible;
+        _source.IsReadOnly = state.NeedsApproval;
+        _close.Content = state.NeedsApproval ? "Cancel" : "Close";
         _body.Children.Clear();
         switch (state)
         {
             case PanelState.Reading:
                 _body.Children.Add(Spinner("Reading the selection…"));
+                break;
+            case PanelState.LoadingHistory:
+                _body.Children.Add(Spinner("Reading clipboard history…"));
+                break;
+            case PanelState.HistoryApproval h:
+                _body.Children.Add(Approval(h.Reason + " Use the newest text from clipboard history instead?",
+                    "Use Clipboard History"));
+                break;
+            case PanelState.ProviderApproval p:
+                _body.Children.Add(Approval(
+                    $"Translation sends the source text to {p.Backend.Provider()} using {p.Backend.Label()}.",
+                    "Send and Translate"));
                 break;
             case PanelState.Translating:
                 _body.Children.Add(Spinner("Translating…"));
@@ -275,6 +290,20 @@ internal sealed class TranslationPanel : Window
         RefreshChrome();
     }
 
+    private UIElement Approval(string message, string action)
+    {
+        var content = new StackPanel();
+        content.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
+        var confirm = new Button
+        {
+            Content = action, Style = (Style)FindResource("AccentButton"),
+            HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 10, 0, 0),
+        };
+        confirm.Click += (_, _) => _controller.Approve();
+        content.Children.Add(confirm);
+        return new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+    }
+
     private UIElement Spinner(string text)
     {
         var spin = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
@@ -294,7 +323,7 @@ internal sealed class TranslationPanel : Window
         _editedHint.Visibility = edited ? Visibility.Visible : Visibility.Collapsed;
         _source.Foreground = edited ? (Brush)FindResource("Ink") : (Brush)FindResource("InkSoft");
         _sourceBox.BorderBrush = edited ? (Brush)FindResource("Accent") : Brushes.Transparent;
-        var canTranslate = !_state.IsBusy && !ClipText.IsBlank(_controller.Draft);
+        var canTranslate = !_state.IsBusy && !_state.NeedsApproval && !ClipText.IsBlank(_controller.Draft);
         foreach (var button in _languageButtons.Values) button.IsEnabled = canTranslate;
         _copy.IsEnabled = _state is PanelState.Done;
     }

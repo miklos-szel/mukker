@@ -20,27 +20,8 @@ enum TranslationOrigin: Equatable {
     }
 }
 
-/// What reading the selection gave: an answer now, or an app that was just
-/// asked to build its accessibility tree and has to be polled
-/// (`SelectedTextReader.Outcome.waking`).
-enum SelectionRead: Equatable {
-    case ready(String?)
-    case waking(pid: pid_t)
-}
-
-/// Translates text by handing it to a command-line client signed in
-/// with the user's own subscription — the Codex CLI (`codex exec`, ChatGPT) or
-/// the Claude Code CLI (`claude -p`, Claude) — so the feature needs no API key.
-///
-/// The source is the text selected in the focused app when there is one
-/// (`SelectedTextReader`, Accessibility only — it never goes through the
-/// pasteboard, so it lands neither on the clipboard nor in history), else the
-/// clipboard *history* (`ClipboardCache`), never the live pasteboard: the
-/// history already honours the ignored-apps and concealed-item rules, so a
-/// password copied from a password manager can never be sent anywhere by a
-/// stray hotkey press. A selection is subject to the same ignored-apps rule
-/// (applied by the caller) and secure fields expose no selection at all.
-///
+/// Translates text through a command-line client signed in with the user's
+/// subscription. History is automatic only after a confirmed empty selection.
 /// Either CLI takes a few seconds and runs as a child process, so the work
 /// happens off the main thread and results come back tagged with a request
 /// generation — a newer request always wins over a late answer to an older one.
@@ -48,8 +29,31 @@ enum SelectionRead: Equatable {
 final class TranslationService: ObservableObject {
     static let shared = TranslationService()
 
+    enum Approval: Equatable {
+        case history(reason: String, requested: TranslationLanguage?)
+        case provider(copySelection: Bool)
+
+        var actionTitle: String {
+            switch self {
+            case .history: return "Use Clipboard History"
+            case .provider: return "Send and Translate"
+            }
+        }
+
+        func message(for backend: TranslationBackend) -> String {
+            switch self {
+            case .history(let reason, _):
+                return "\(reason) Use the newest text from clipboard history instead?"
+            case .provider:
+                return "Translation sends the source text to \(backend.provider) using \(backend.label)."
+            }
+        }
+    }
+
     enum State: Equatable {
         case idle
+        case loadingHistory(language: TranslationLanguage, backend: TranslationBackend)
+        case approval(Approval, source: String, language: TranslationLanguage, backend: TranslationBackend)
         case running(source: String, language: TranslationLanguage, backend: TranslationBackend)
         case done(source: String, translation: String, language: TranslationLanguage,
                   backend: TranslationBackend)
@@ -60,8 +64,8 @@ final class TranslationService: ObservableObject {
         /// other-language button re-sends. Empty when there was nothing to send.
         var source: String? {
             switch self {
-            case .idle: return nil
-            case let .running(source, _, _), let .done(source, _, _, _), let .failed(source, _, _, _):
+            case .idle, .loadingHistory: return nil
+            case let .approval(_, source, _, _), let .running(source, _, _), let .done(source, _, _, _), let .failed(source, _, _, _):
                 return source
             }
         }
@@ -71,7 +75,7 @@ final class TranslationService: ObservableObject {
         var language: TranslationLanguage? {
             switch self {
             case .idle: return nil
-            case let .running(_, language, _), let .done(_, _, language, _), let .failed(_, _, language, _):
+            case let .loadingHistory(language, _), let .approval(_, _, language, _), let .running(_, language, _), let .done(_, _, language, _), let .failed(_, _, language, _):
                 return language
             }
         }
@@ -81,14 +85,21 @@ final class TranslationService: ObservableObject {
         var backend: TranslationBackend? {
             switch self {
             case .idle: return nil
-            case let .running(_, _, backend), let .done(_, _, _, backend), let .failed(_, _, _, backend):
+            case let .loadingHistory(_, backend), let .approval(_, _, _, backend), let .running(_, _, backend), let .done(_, _, _, backend), let .failed(_, _, _, backend):
                 return backend
             }
         }
 
-        var isRunning: Bool {
-            if case .running = self { return true }
+        var needsApproval: Bool {
+            if case .approval = self { return true }
             return false
+        }
+
+        var isRunning: Bool {
+            switch self {
+            case .running, .loadingHistory: return true
+            default: return false
+            }
         }
     }
 
@@ -104,8 +115,8 @@ final class TranslationService: ObservableObject {
     /// network or a stuck login prompt doesn't leave the spinner up forever.
     nonisolated static let timeout: TimeInterval = 60
 
-    init(settings: TranslationSettings = .shared) {
-        self.settings = settings
+    init(settings: TranslationSettings? = nil) {
+        self.settings = settings ?? .shared
     }
 
     /// Where the text being translated came from, for the panel's header. Kept
@@ -122,7 +133,7 @@ final class TranslationService: ObservableObject {
         draft != (state.source ?? "")
     }
 
-    /// The poll after `SelectionRead.waking`. Invalidated by `cancel()`.
+    /// The poll while the source app builds its accessibility tree. Invalidated by `cancel()`.
     private var selectionPoll: Timer?
 
     /// How long a just-woken Chromium app gets to build its tree — measured at
@@ -133,84 +144,122 @@ final class TranslationService: ObservableObject {
 
     // MARK: - Requests
 
-    /// Translates what `readSelection()` found: the selection or the newest
-    /// history entry at once, or — for an app that is still building its
-    /// accessibility tree — after polling it for up to
-    /// `selectionWakeTimeout`. The panel shows "Reading the selection…"
-    /// meanwhile (a running state with an empty source).
-    ///
-    /// A nil `language` is the automatic shortcut: the target is the default
-    /// one for the source's detected language, resolved once the text is known.
-    func translate(_ read: SelectionRead, to language: TranslationLanguage?) {
+    func translate(_ read: SelectedTextReader.Outcome, to language: TranslationLanguage?,
+                   onSelectionRead: @escaping @MainActor () -> Void) {
         switch read {
-        case .ready(let selection):
-            translateSelectionOrLatest(to: language, selection: selection)
+        case .selection(let selection):
+            onSelectionRead()
+            translateSource(selection.text, history: [], to: language)
+        case .nothingSelected:
+            translateLatest(to: language)
+            onSelectionRead()
+        case .notExposed:
+            onSelectionRead()
+            requestHistoryApproval("The focused app did not expose a selection.", requested: language)
+        case .unavailable(let reason):
+            onSelectionRead()
+            requestHistoryApproval(reason, requested: language)
         case .waking(let pid):
-            awaitSelection(inApp: pid, language: language)
+            awaitSelection(inApp: pid, language: language, onSelectionRead: onSelectionRead)
         }
     }
 
-    private func awaitSelection(inApp pid: pid_t, language: TranslationLanguage?) {
+    private func awaitSelection(inApp pid: pid_t, language: TranslationLanguage?,
+                                onSelectionRead: @escaping @MainActor () -> Void) {
         cancel()
         let token = generation
         origin = .selection
         draft = ""
         state = .running(source: "", language: language ?? settings.defaultTarget(for: .other),
                          backend: settings.backend)
-        Log.translate.info("translate: waiting for pid \(pid) to build its accessibility tree")
-        let deadline = Date().addingTimeInterval(Self.selectionWakeTimeout)
-        // A run-loop timer in `.common`, not `asyncAfter`: it must keep firing
-        // while a menu is tracking (the menu items take this path too).
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.selectionWakeTimeout
         let timer = Timer(timeInterval: Self.selectionPollInterval, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
                 guard let self, token == self.generation else {
                     timer.invalidate()
                     return
                 }
-                let outcome = SelectedTextReader.shared.readFocused(inApp: pid)
-                let keepWaiting: Bool
-                switch outcome {
-                case .noFocusedElement, .nothingSelected: keepWaiting = Date() < deadline
-                default: keepWaiting = false
+                var outcome = SelectedTextReader.shared.readFocused(inApp: pid)
+                if case .waking = outcome {
+                    guard ProcessInfo.processInfo.systemUptime >= deadline else { return }
+                    outcome = .unavailable("Reading the selection timed out.")
                 }
-                guard !keepWaiting else { return }
                 timer.invalidate()
                 self.selectionPoll = nil
-                self.translateSelectionOrLatest(to: language, selection: self.accept(outcome))
+                self.translate(outcome, to: language, onSelectionRead: onSelectionRead)
             }
         }
         selectionPoll = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    private func requestHistoryApproval(_ reason: String, requested: TranslationLanguage?) {
+        cancel()
+        origin = nil
+        draft = ""
+        state = .approval(.history(reason: reason, requested: requested), source: "",
+                          language: requested ?? settings.defaultTarget(for: .other), backend: settings.backend)
+    }
+
+    func approve() {
+        guard case let .approval(approval, text, language, backend) = state else { return }
+        switch approval {
+        case .history(_, let requested):
+            translateLatest(to: requested)
+        case .provider(let copySelection):
+            guard let executable = resolvedExecutablePath(for: backend) else {
+                state = .failed(source: text, message: Self.notFoundMessage(for: backend),
+                                language: language, backend: backend)
+                return
+            }
+            settings.acknowledgeProvider(backend)
+            startTranslation(text, to: language, backend: backend, executable: executable,
+                             copySelection: copySelection)
+        }
+    }
+
     /// Translates the panel's source field — edited or not — into `language`,
     /// or (nil) into the default target for its detected language.
     func translateDraft(to language: TranslationLanguage?) {
         let text = draft
-        guard !SelectedTextReader.isBlank(text) else { return }
+        guard !state.needsApproval, !SelectedTextReader.isBlank(text) else { return }
         translate(text, to: language ?? settings.defaultTarget(forText: text), origin: isDraftEdited ? .edited : (origin ?? .history))
     }
 
-    /// Translates `selection` — text selected in the focused app, read through
-    /// Accessibility by the caller *before* the panel took focus — or, when
-    /// there is none, the newest text entry of the clipboard history.
-    func translateSelectionOrLatest(to requested: TranslationLanguage?, selection: String?) {
-        // Before the text is known (failures), an automatic request shows the
-        // fallback target; once it is, the detected language picks it.
+    private func translateLatest(to requested: TranslationLanguage?) {
+        cancel()
+        let token = generation
+        let fallback = requested ?? settings.defaultTarget(for: .other)
+        origin = .history
+        draft = ""
+        state = .loadingHistory(language: fallback, backend: settings.backend)
+        ClipboardMonitor.shared.pollNow()
+        ClipboardWriter.queue.async { [weak self] in
+            do {
+                let latest = try ClipboardRepository().newestText()
+                ClipboardWriter.publish { [weak self] in
+                    guard let self, self.generation == token else { return }
+                    self.translateSource(nil, history: latest.map { [$0] } ?? [], to: requested)
+                }
+            } catch {
+                ClipboardWriter.publish { [weak self] in
+                    guard let self, self.generation == token else { return }
+                    self.fail("Couldn’t read clipboard history.", language: fallback, origin: .history)
+                }
+            }
+        }
+    }
+
+    private func translateSource(_ selection: String?, history: [ClipItem], to requested: TranslationLanguage?) {
         let language = requested ?? settings.defaultTarget(for: .other)
         let target = { (text: String) in requested ?? self.settings.defaultTarget(forText: text) }
-        let cache = ClipboardCache.shared
         let limit = ClipboardSettings.shared.maxClipSize.characterLimit
-        switch Self.source(selection: selection, history: cache.items, characterLimit: limit) {
+        switch Self.source(selection: selection, history: history, characterLimit: limit) {
         case .selection(let text):
             Log.translate.info("translate source: selection")
-            // The user asked for a translated selection to be copied too, so
-            // the original sits in history beside its translation. Written
-            // directly — never a synthetic ⌘C (see SelectedTextReader).
-            if settings.copiesSelection { copy(text) }
-            translate(text, to: target(text), origin: .selection)
+            translate(text, to: target(text), origin: .selection, copySelection: settings.copiesSelection)
         case .history(let item):
-            if let text = cache.fullText(for: item), !SelectedTextReader.isBlank(text) {
+            if let text = item.textContent, !SelectedTextReader.isBlank(text) {
                 Log.translate.info("translate source: clipboard history")
                 translate(text, to: target(text), origin: .history)
             } else {
@@ -224,36 +273,6 @@ final class TranslationService: ObservableObject {
                  language: language, origin: .selection)
             Log.translate.info("translate: selection over the size limit (\(count) > \(limit))")
         }
-    }
-
-    /// The text selected in the focused app, or nil — no grant, nothing
-    /// selected, our own window focused, or an app the clipboard ignores (the
-    /// same rule history applies, so a password manager's text is never sent).
-    /// Must run before anything takes focus; never prompts. Logs why, never
-    /// the text.
-    func readSelection() -> SelectionRead {
-        let outcome = SelectedTextReader.shared.read()
-        if case .waking(let pid) = outcome { return .waking(pid: pid) }
-        return .ready(accept(outcome))
-    }
-
-    /// The selection text an outcome carries, unless it came from an app the
-    /// clipboard ignores. Logs why there is none.
-    private func accept(_ outcome: SelectedTextReader.Outcome) -> String? {
-        switch outcome {
-        case .selection(let selection):
-            if let app = selection.bundleIdentifier,
-               ClipboardSettings.shared.ignoredBundleIDs.contains(app) {
-                Log.translate.info("translate: selection in ignored app \(app, privacy: .public) not used")
-                return nil
-            }
-            return selection.text
-        case .notTrusted:
-            Log.translate.info("translate: no Accessibility grant, selection not read")
-        case .noFocusedElement, .ownApp, .nothingSelected, .timedOut, .waking:
-            Log.translate.info("translate: no selection (\(String(describing: outcome), privacy: .public))")
-        }
-        return nil
     }
 
     private func failNothingToTranslate(_ language: TranslationLanguage) {
@@ -272,13 +291,12 @@ final class TranslationService: ObservableObject {
     /// Translates `text`. Also the entry point of the panel's other-language
     /// button, which passes the *original* source — by then the translation is
     /// the newest history entry, and re-translating that would be wrong.
-    func translate(_ text: String, to language: TranslationLanguage, origin: TranslationOrigin) {
+    private func translate(_ text: String, to language: TranslationLanguage, origin: TranslationOrigin,
+                           copySelection: Bool = false) {
         cancel()
-        let token = generation
         let backend = settings.backend
         self.origin = origin
         draft = text
-        state = .running(source: text, language: language, backend: backend)
 
         guard let executable = resolvedExecutablePath(for: backend) else {
             state = .failed(source: text, message: Self.notFoundMessage(for: backend),
@@ -287,12 +305,26 @@ final class TranslationService: ObservableObject {
             return
         }
 
+        guard settings.hasAcknowledgedProvider(backend) else {
+            state = .approval(.provider(copySelection: copySelection), source: text,
+                              language: language, backend: backend)
+            return
+        }
+        startTranslation(text, to: language, backend: backend, executable: executable,
+                         copySelection: copySelection)
+    }
+
+    private func startTranslation(_ text: String, to language: TranslationLanguage,
+                                  backend: TranslationBackend, executable: String, copySelection: Bool) {
+        let token = generation
+        if copySelection { copy(text) }
+        state = .running(source: text, language: language, backend: backend)
         let model = settings.model(for: backend)
         let job = TranslationJob()
         self.job = job
         Log.translate.info("translate start: \(text.count) chars → \(language.rawValue, privacy: .public) via \(backend.rawValue, privacy: .public)")
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let outcome = Self.run(job: job, backend: backend, executable: executable,
                                    text: text, language: language, model: model)
             Task { @MainActor [weak self] in
@@ -312,7 +344,10 @@ final class TranslationService: ObservableObject {
             self.job = nil
             Log.translate.info("translate: cancelled in-flight request")
         }
-        if state.isRunning { state = .idle }
+        if state.isRunning || state.needsApproval {
+            state = .idle
+            draft = ""
+        }
     }
 
     /// Writes `text` to the pasteboard. Deliberately does *not* call

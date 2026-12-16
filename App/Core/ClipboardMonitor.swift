@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 
 /// Polls NSPasteboard for changes and persists new text/image items.
+@MainActor
 final class ClipboardMonitor {
     static let shared = ClipboardMonitor()
 
@@ -10,6 +11,10 @@ final class ClipboardMonitor {
     private var timer: Timer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var isProcessingTick = false
+    private var activationObserver: NSObjectProtocol?
+    private var lastForegroundApp: String?
+    private var excludedChangeCount: Int?
+    private var activationChangeCount = 0
 
     init(repository: ClipboardRepository = ClipboardRepository()) {
         self.repository = repository
@@ -17,6 +22,24 @@ final class ClipboardMonitor {
 
     func start() {
         stop()
+        lastForegroundApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        activationChangeCount = NSPasteboard.general.changeCount
+        // A copy in an ignored app may still be pending at the next poll.
+        // Remember that change when the user switches away from the app.
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
+        ) { [weak self] note in
+            // Snapshot at notification delivery. A later main-queue read can
+            // already contain a copy made in the newly activated application.
+            let count = NSPasteboard.general.changeCount
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let bundle = app?.bundleIdentifier
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.activated(bundle, at: count) }
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.activated(bundle, at: count) }
+            }
+        }
         let timer = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in
             self?.tick()
         }
@@ -28,35 +51,46 @@ final class ClipboardMonitor {
         Log.clipboard.info("Clipboard monitor started")
     }
 
+    private func activated(_ bundle: String?, at count: Int) {
+        guard activationObserver != nil else { return }
+        if count != activationChangeCount, count != lastChangeCount, let previous = lastForegroundApp,
+           ClipboardSettings.shared.ignoredBundleIDs.contains(previous) {
+            excludedChangeCount = count
+        }
+        activationChangeCount = count
+        lastForegroundApp = bundle
+    }
+
     func stop() {
+        if let activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
+            self.activationObserver = nil
+        }
         timer?.invalidate()
         timer = nil
     }
 
     /// Lets the fast-append service suppress one capture cycle after it
     /// writes a merged result back to the pasteboard.
-    func suppressNextChange() {
-        lastChangeCount = NSPasteboard.general.changeCount
+    func suppressNextChange(changeCount: Int? = nil) {
+        lastChangeCount = changeCount ?? NSPasteboard.general.changeCount
     }
 
     /// Immediately checks the pasteboard (used by FastAppendService so a
     /// double-⌘C merge never races against the 200 ms poll interval).
-    @MainActor
     func pollNow() {
         tickOnMain()
     }
 
-    private func tick() {
+    nonisolated private func tick() {
         // The timer fires on RunLoop.main, so we're on the main thread.
         MainActor.assumeIsolated {
             tickOnMain()
         }
     }
 
-    @MainActor
     private func tickOnMain() {
-        // WebKit's HTML-to-RTF importer runs a nested main run loop; guard
-        // against re-entering from the `.common`-mode poll timer mid-capture.
+        // A pasteboard provider may spin the run loop while supplying data.
         guard !isProcessingTick else { return }
         isProcessingTick = true
         defer { isProcessingTick = false }
@@ -95,10 +129,12 @@ final class ClipboardMonitor {
     /// The single "may this copy be recorded at all" decision, shared by the
     /// poller and fast-append: not from an ignored app and, when
     /// `ignoreConcealedItems` is on, not marked sensitive.
-    @MainActor
     func shouldRecord(_ pb: NSPasteboard, sourceApp: String?, settings: ClipboardSettings) -> Bool {
-        if let app = sourceApp, settings.ignoredBundleIDs.contains(app) {
-            Log.clipboard.debug("Skipping clipboard from ignored app \(app, privacy: .public)")
+        // An explicit source marker can add an exclusion, never override one.
+        let declared = pb.string(forType: .init("org.nspasteboard.source"))
+        if pb.changeCount == excludedChangeCount ||
+            Self.excludedSource(foreground: sourceApp, declared: declared, ignored: settings.ignoredBundleIDs) {
+            Log.clipboard.debug("Skipping clipboard from ignored app")
             return false
         }
         if settings.ignoreConcealedItems, isSensitiveCopy(pb, settings: settings) {
@@ -108,10 +144,14 @@ final class ClipboardMonitor {
         return true
     }
 
+    nonisolated static func excludedSource(foreground: String?, declared: String?, ignored: Set<String>) -> Bool {
+        [foreground, declared].compactMap { $0 }.contains { ignored.contains($0) }
+    }
+
     /// Pasteboard types whose mere presence marks a copy as not-for-history: the
     /// nspasteboard.org conventions (concealed / transient / auto-generated) and
     /// the 1Password app's own marker.
-    static let sensitiveTypeIdentifiers: Set<String> = [
+    nonisolated static let sensitiveTypeIdentifiers: Set<String> = [
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
         "org.nspasteboard.AutoGeneratedType",
@@ -120,7 +160,7 @@ final class ClipboardMonitor {
 
     /// Pure half of the sensitivity check: does this set of pasteboard type
     /// identifiers carry one of the opt-out markers?
-    static func isSensitive(typeIdentifiers: [String]) -> Bool {
+    nonisolated static func isSensitive(typeIdentifiers: [String]) -> Bool {
         typeIdentifiers.contains { sensitiveTypeIdentifiers.contains($0) }
     }
 
@@ -133,7 +173,6 @@ final class ClipboardMonitor {
     ///    browser-extension popup. Those extensions copy through the browser's normal
     ///    clipboard (no concealed marker) and the frontmost app is the browser, so the
     ///    source URL is the only reliable signal that the copy came from the manager.
-    @MainActor
     private func isSensitiveCopy(_ pb: NSPasteboard, settings: ClipboardSettings) -> Bool {
         let types = (pb.types ?? []).map(\.rawValue)
         if Self.isSensitive(typeIdentifiers: types) { return true }
@@ -156,134 +195,41 @@ final class ClipboardMonitor {
         return id.isEmpty ? nil : String(id)
     }
 
-    // MARK: - Rich text
-
-    /// Native RTF from the pasteboard, if the source provided it. Cheap — no conversion.
-    private func nativeRichText(from pb: NSPasteboard) -> Data? {
-        pb.data(forType: .rtf)
-    }
-
-    /// RTF for the current pasteboard text: native RTF as-is, else converted from
-    /// HTML. The HTML importer is WebKit-backed — slow, and it would fetch any
-    /// remote resource the markup names — so the HTML is sanitised first and this
-    /// is only called once the text is known to become a new history item.
-    @MainActor
-    private func richTextData(from pb: NSPasteboard) -> Data? {
-        if let rtf = nativeRichText(from: pb) { return rtf }
-        guard let html = pb.data(forType: .html) else { return nil }
-        let clean = HTMLSanitizer.sanitize(html)
-        guard let attr = try? NSAttributedString(
-                data: clean,
-                options: [.documentType: NSAttributedString.DocumentType.html,
-                          .characterEncoding: String.Encoding.utf8.rawValue,
-                          .timeout: Self.htmlImportTimeout],
-                documentAttributes: nil) else { return nil }
-        return try? attr.data(from: NSRange(location: 0, length: attr.length),
-                              documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
-    }
-
-    /// Seconds the HTML importer may spend on one copy before giving up.
-    private static let htmlImportTimeout: TimeInterval = 2
-
     // MARK: - Capture
 
-    @MainActor
     private func captureText(_ text: String, pb: NSPasteboard, sourceApp: String?) {
-        // Ignore text over the configured size limit to avoid history bloat.
-        if let limit = ClipboardSettings.shared.maxClipSize.characterLimit,
-           text.count > limit {
-            Log.clipboard.debug("Skipping clipboard text over max size (\(text.count, privacy: .public) > \(limit, privacy: .public))")
-            return
+        let settings = ClipboardSettings.shared
+        if let limit = settings.maxClipSize.characterLimit, text.count > limit { return }
+        let rtf = pb.data(forType: .rtf)
+        let html = rtf == nil ? pb.data(forType: .html) : nil
+        guard pb.changeCount == lastChangeCount else { return }
+        let policy = ClipboardWriter.Policy(settings)
+        let now = Date()
+        ClipboardWriter.queue.async { [repository] in
+            let hash = ContentHash.sha256Hex(text)
+            let path = rtf.map { _ in AppPaths.richTextDirectory.appendingPathComponent("\(hash).rtf").path }
+            let item = ClipItem(id: nil, kind: .text, textContent: text, imagePath: nil,
+                                imageWidth: nil, imageHeight: nil, previewText: String(text.prefix(200)),
+                                sourceApp: sourceApp, createdAt: now, pinned: false, contentHash: hash,
+                                lastUsedAt: nil, richTextPath: path)
+            ClipboardWriter.persist(item, payload: rtf, html: html, policy: policy, repository: repository)
         }
-        let hash = ContentHash.sha256Hex(text)
-
-        // A re-copy never pays for an HTML conversion: only native RTF (cheap) is
-        // offered to the duplicate path, to fill in a row that has no formatting yet.
-        do {
-            if let existing = try repository.fetchOne(contentHash: hash) {
-                handleDuplicate(existing, label: "text", richText: { self.nativeRichText(from: pb) })
-                return
-            }
-        } catch {
-            Log.clipboard.error("Failed to look up text item: \(error.localizedDescription)")
-            return
-        }
-
-        // Formatting (if any) is stored on disk, named by the same plain-text hash —
-        // but only written once the row exists (see `persist`).
-        let rtfData = richTextData(from: pb)
-        let richURL = rtfData.map { _ in AppPaths.richTextDirectory.appendingPathComponent("\(hash).rtf") }
-        let item = ClipItem(
-            id: nil,
-            kind: .text,
-            textContent: text,
-            imagePath: nil,
-            imageWidth: nil,
-            imageHeight: nil,
-            previewText: String(text.prefix(200)),
-            sourceApp: sourceApp,
-            createdAt: Date(),
-            pinned: false,
-            contentHash: hash,
-            lastUsedAt: nil,
-            richTextPath: richURL?.path
-        )
-        var sidecar: Sidecar?
-        if let rtfData, let richURL {
-            sidecar = Sidecar(data: rtfData, url: richURL, isRequired: false)
-        }
-        persist(item, label: "text", sidecar: sidecar,
-                duplicateRichText: { self.nativeRichText(from: pb) })
     }
 
-    /// Serial, so two quick image copies are canonicalised — and handed back to
-    /// the main thread for `persist` — in copy order.
-    private let imageQueue = DispatchQueue(label: "ClipboardMonitor.image", qos: .userInitiated)
-
-    /// Reads only the raw pasteboard bytes on the main thread; decoding,
-    /// re-encoding and hashing (hundreds of ms for a 5K screenshot) run on
-    /// `imageQueue`, then the row is persisted back on main exactly as before.
-    @MainActor
     private func captureImage(pb: NSPasteboard, sourceApp: String?) {
-        guard let data = pb.data(forType: .png) ?? pb.data(forType: .tiff) else { return }
-        // Taken now, not when the background work finishes, so a text copy made
-        // meanwhile still sorts as the newer of the two.
-        let createdAt = Date()
-        // The monitor lives for the whole app run; nothing here races on it —
-        // it is only touched again on the main thread.
-        nonisolated(unsafe) let monitor = self
-        imageQueue.async {
+        guard let data = pb.data(forType: .png) ?? pb.data(forType: .tiff),
+              pb.changeCount == lastChangeCount else { return }
+        let policy = ClipboardWriter.Policy(.shared)
+        let now = Date()
+        ClipboardWriter.queue.async { [repository] in
             guard let image = Self.canonicalImage(from: data) else { return }
-            // `.common` modes, not `DispatchQueue.main`: a capture made while a
-            // menu is tracking must not wait for the menu to close (NSMenu's
-            // tracking loop never drains the main dispatch queue). Blocks run
-            // in submission order, so copy order is preserved.
-            RunLoop.main.perform(inModes: [.common]) {
-                MainActor.assumeIsolated {
-                    monitor.persistImage(image, sourceApp: sourceApp, createdAt: createdAt)
-                }
-            }
+            let url = AppPaths.imagesDirectory.appendingPathComponent("\(image.hash).png")
+            let item = ClipItem(id: nil, kind: .image, textContent: nil, imagePath: url.path,
+                                imageWidth: image.width, imageHeight: image.height,
+                                previewText: "Image \(image.width)×\(image.height)", sourceApp: sourceApp,
+                                createdAt: now, pinned: false, contentHash: image.hash, lastUsedAt: nil)
+            ClipboardWriter.persist(item, payload: image.png, policy: policy, repository: repository)
         }
-    }
-
-    @MainActor
-    private func persistImage(_ image: CanonicalImage, sourceApp: String?, createdAt: Date) {
-        let url = AppPaths.imagesDirectory.appendingPathComponent("\(image.hash).png")
-        let item = ClipItem(
-            id: nil,
-            kind: .image,
-            textContent: nil,
-            imagePath: url.path,
-            imageWidth: image.width,
-            imageHeight: image.height,
-            previewText: "Image \(image.width)×\(image.height)",
-            sourceApp: sourceApp,
-            createdAt: createdAt,
-            pinned: false,
-            contentHash: image.hash,
-            lastUsedAt: nil
-        )
-        persist(item, label: "image", sidecar: Sidecar(data: image.png, url: url, isRequired: true))
     }
 
     /// A pasteboard image re-encoded to the canonical PNG that is stored and hashed.
@@ -315,7 +261,6 @@ final class ClipboardMonitor {
                               hash: ContentHash.sha256Hex(png))
     }
 
-    @MainActor
     private func captureFiles(pb: NSPasteboard, sourceApp: String?) {
         guard let urls = pb.readObjects(forClasses: [NSURL.self],
                                         options: [.urlReadingFileURLsOnly: true]) as? [URL],
@@ -341,93 +286,10 @@ final class ClipboardMonitor {
             contentHash: hash,
             lastUsedAt: nil
         )
-        persist(item, label: "file")
-    }
-
-    /// An on-disk file a new row owns (image PNG / RTF). `isRequired`: the row is
-    /// useless without it (an image), so a failed write removes the row again.
-    private struct Sidecar {
-        let data: Data
-        let url: URL
-        let isRequired: Bool
-    }
-
-    /// Inserts `item` and only then writes its sidecar. Writing after the insert
-    /// means a duplicate or a failed insert never leaves an unreferenced file
-    /// behind, and it is what makes the launch-time orphan sweep race-free: any
-    /// sidecar on disk already has its row (see `removeOrphanedSidecarFiles`).
-    @MainActor
-    private func persist(_ item: ClipItem, label: String, sidecar: Sidecar? = nil,
-                         duplicateRichText: (() -> Data?)? = nil) {
-        do {
-            if var inserted = try repository.insertIfNew(item) {
-                guard let id = inserted.id else { return }
-                if let sidecar, !writeSidecar(sidecar) {
-                    if sidecar.isRequired {
-                        try repository.delete(id: id)
-                        return
-                    }
-                    try repository.setRichTextPath(id: id, path: nil)
-                    inserted.richTextPath = nil
-                }
-                Log.clipboard.info("Captured \(label, privacy: .public) item id=\(id)")
-                ClipboardCache.shared.insertNew(inserted)
-                let trimmed = try repository.trim(to: ClipboardSettings.shared.maxHistoryItems)
-                // The repository deleted the rows and their files; the cache must
-                // not keep offering them (pasting one would write nothing).
-                let trimmedIDs = Set(trimmed.compactMap(\.id))
-                if !trimmedIDs.isEmpty { ClipboardCache.shared.remove(ids: trimmedIDs) }
-                ForeverHistoryArchive.archive(trimmed)
-            } else if let existing = try repository.fetchOne(contentHash: item.contentHash) {
-                handleDuplicate(existing, label: label, richText: duplicateRichText)
-            }
-        } catch {
-            Log.clipboard.error("Failed to save \(label, privacy: .public) item: \(error.localizedDescription)")
-        }
-    }
-
-    /// Re-copy of content already in history: bump it to the top (when
-    /// `moveToTopOnUse`) instead of silently dropping the capture, and give a text
-    /// row that was stored without formatting the copy's RTF.
-    @MainActor
-    private func handleDuplicate(_ existing: ClipItem, label: String, richText: (() -> Data?)?) {
-        guard let id = existing.id else { return }
-        let moveToTop = ClipboardSettings.shared.moveToTopOnUse
-        do {
-            var changed = false
-            if existing.kind == .text, existing.richTextPath == nil, let rtf = richText?() {
-                // Same ordering as a new row: reference first, then write.
-                let url = AppPaths.richTextDirectory.appendingPathComponent("\(existing.contentHash).rtf")
-                try repository.setRichTextPath(id: id, path: url.path)
-                if writeSidecar(Sidecar(data: rtf, url: url, isRequired: false)) {
-                    changed = true
-                } else {
-                    try repository.setRichTextPath(id: id, path: nil)
-                }
-            }
-            if moveToTop {
-                try repository.bumpLastUsed(id: id)
-                changed = true
-            }
-            guard changed, let refreshed = try repository.fetchOne(id: id) else { return }
-            if moveToTop {
-                ClipboardCache.shared.upsert(refreshed)
-            } else {
-                ClipboardCache.shared.update(refreshed)
-            }
-            Log.clipboard.debug("Refreshed duplicate \(label, privacy: .public) item id=\(id)")
-        } catch {
-            Log.clipboard.error("Failed to refresh duplicate \(label, privacy: .public) item: \(error.localizedDescription)")
-        }
-    }
-
-    private func writeSidecar(_ sidecar: Sidecar) -> Bool {
-        do {
-            try AppPaths.writePrivateFile(sidecar.data, to: sidecar.url)
-            return true
-        } catch {
-            Log.clipboard.error("Failed to write \(sidecar.url.lastPathComponent, privacy: .public): \(error.localizedDescription)")
-            return false
+        guard pb.changeCount == lastChangeCount else { return }
+        let policy = ClipboardWriter.Policy(.shared)
+        ClipboardWriter.queue.async { [repository] in
+            ClipboardWriter.persist(item, policy: policy, repository: repository)
         }
     }
 }

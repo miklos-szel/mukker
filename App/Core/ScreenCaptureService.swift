@@ -15,6 +15,7 @@ struct DisplayCapture {
 enum ScreenCaptureError: Error {
     case noDisplays
     case displayNotFound
+    case windowNotFound
 }
 
 /// Captures displays as still images via ScreenCaptureKit (macOS 14+).
@@ -104,12 +105,14 @@ final class ScreenCaptureService {
     }
 
     /// Build a region capturer for the given display id.
-    func regionCapturer(displayID: CGDirectDisplayID) async throws -> RegionCapturer {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    func regionCapturer(displayID: CGDirectDisplayID, excludingWindow: CGWindowID? = nil) async throws -> RegionCapturer {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: excludingWindow == nil)
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw ScreenCaptureError.displayNotFound
         }
-        return RegionCapturer(filter: SCContentFilter(display: display, excludingWindows: []))
+        let excluded = content.windows.filter { $0.windowID == excludingWindow }
+        if excludingWindow != nil && excluded.isEmpty { throw ScreenCaptureError.windowNotFound }
+        return RegionCapturer(filter: SCContentFilter(display: display, excludingWindows: excluded))
     }
 
     private func captureImage(of display: SCDisplay, on screen: NSScreen) async throws -> CGImage {

@@ -82,8 +82,19 @@ final class FastAppendService {
         // app, not a concealed/password-manager copy.
         guard settings.keepText else { return }
         // Poll immediately so we never race against the 200–300 ms poll timer.
+        let count = NSPasteboard.general.changeCount
         ClipboardMonitor.shared.pollNow()
+        // The worker publishes the second copy before this callback. A new
+        // clipboard generation in the meantime invalidates the append.
+        ClipboardWriter.queue.async { [weak self] in
+            ClipboardWriter.publish { [weak self] in self?.finishAppend(changeCount: count) }
+        }
+    }
+
+    private func finishAppend(changeCount: Int) {
+        let settings = ClipboardSettings.shared
         let pb = NSPasteboard.general
+        guard settings.fastAppendEnabled, settings.keepText, pb.changeCount == changeCount else { return }
         let sourceApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         guard ClipboardMonitor.shared.shouldRecord(pb, sourceApp: sourceApp, settings: settings) else { return }
         guard let current = pb.string(forType: .string), !current.isEmpty else { return }
@@ -94,7 +105,10 @@ final class FastAppendService {
         // old pinned item look like "the latest copy".
         let textItems = ClipboardCache.shared.items
             .filter { $0.kind == .text }
-            .sorted { $0.effectiveTimestamp > $1.effectiveTimestamp }
+            .sorted {
+                if $0.effectiveTimestamp == $1.effectiveTimestamp { return ($0.id ?? 0) > ($1.id ?? 0) }
+                return $0.effectiveTimestamp > $1.effectiveTimestamp
+            }
         guard textItems.count >= 2 else { return }
         // If the monitor hasn't recorded this copy (over the size limit, …)
         // the items are not what we think they are — merging would glue
@@ -107,16 +121,18 @@ final class FastAppendService {
         let target = textItems[1]
         guard let targetId = target.id else { return }
 
-        let previousText = ClipboardCache.shared.fullText(for: target) ?? (target.textContent ?? "")
+        guard let previousText = ClipboardCache.shared.fullText(for: target) else { return }
         let merged = Self.merge(previous: previousText, current: current, separator: settings.appendSeparator)
 
-        guard Self.applyMerge(target: target,
+        if let limit = settings.maxClipSize.characterLimit, merged.count > limit { return }
+        guard pb.changeCount == changeCount,
+              Self.applyMerge(target: target,
                               fragment: fragment,
                               merged: merged,
                               repository: repository,
                               cache: ClipboardCache.shared) else { return }
 
-        if settings.fastAppendBackToPasteboard {
+        if settings.fastAppendBackToPasteboard, pb.changeCount == changeCount {
             pb.clearContents()
             pb.setString(merged, forType: .string)
             // Don't let the monitor capture our own write as a new item.
@@ -138,26 +154,12 @@ final class FastAppendService {
                            merged: String,
                            repository: ClipboardRepository,
                            cache: ClipboardCache) -> Bool {
-        guard let targetId = target.id else { return false }
         let newHash = ContentHash.sha256Hex(merged)
         do {
-            if let existing = try repository.fetchOne(contentHash: newHash),
-               let existingId = existing.id, existingId != targetId {
-                try repository.bumpLastUsed(id: existingId)
-                if let refreshed = try repository.fetchOne(id: existingId) {
-                    cache.upsert(refreshed)
-                }
-            } else {
-                try repository.updateTextContent(id: targetId, newContent: merged, newHash: newHash)
-                if let refreshed = try repository.fetchOne(id: targetId) {
-                    cache.update(refreshed)
-                }
-            }
-            // Drop the unmerged transient fragment so only the merged item stays.
-            if let fragmentId = fragment.id, fragmentId != targetId, !fragment.pinned {
-                try repository.delete(id: fragmentId)
-                cache.remove(id: fragmentId)
-            }
+            guard let updated = try repository.mergeText(target: target, fragment: fragment,
+                                                         merged: merged, hash: newHash) else { return false }
+            if let fragmentId = fragment.id, !fragment.pinned { cache.remove(id: fragmentId) }
+            cache.upsert(updated)
             return true
         } catch {
             Log.clipboard.error("Fast append failed: \(error.localizedDescription)")

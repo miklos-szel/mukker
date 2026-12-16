@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -66,7 +67,7 @@ public sealed class AppHost : IDisposable
         Database = new Database(Paths.DatabasePath);
         Clips = new ClipboardRepository(Database, Paths.DataDirectory);
         Snippets = new SnippetRepository(Database);
-        Retention = new RetentionService(Clips, () => Settings.Current.Clipboard);
+        Retention = new RetentionService(Clips, Settings.ReadRetentionSettings);
 
         MessageWindow = new MessageWindow();
         HotKeys = new HotKeyManager(MessageWindow);
@@ -84,12 +85,12 @@ public sealed class AppHost : IDisposable
             () => DictationSvc.IsRecording, DictationSvc.HandleTriggerEvents, DictationSvc.EscapePressed);
 
         _retentionTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(1) };
-        _retentionTimer.Tick += (_, _) => SweepRetention();
+        _retentionTimer.Tick += (_, _) => _ = SweepRetention();
         _settingsDebounce = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _settingsDebounce.Tick += (_, _) =>
         {
             _settingsDebounce.Stop();
-            SweepRetention();
+            _ = SweepRetention();
         };
     }
 
@@ -119,8 +120,8 @@ public sealed class AppHost : IDisposable
         DictationHook.Sync();
         Chime.Reschedule();
         _retentionTimer.Start();
-        SweepRetention();
-        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+        _startupSweep = SweepRetention();
+        _ = Monitor.Enqueue(() =>
         {
             try { Clips.RemoveOrphanedSidecarFiles(); } catch (Exception e) { Log($"orphan sweep: {e.Message}"); }
         });
@@ -179,14 +180,32 @@ public sealed class AppHost : IDisposable
         });
     }
 
-    public void SweepRetention()
+    private Task<bool>? _startupSweep;
+
+    // Do not display expired rows while startup cleanup is pending. A
+    // failed archive leaves the rows intact, so retry on the next open.
+    internal Task<bool> WaitForStartupSweep()
     {
-        try
+        if (_startupSweep is { IsCompletedSuccessfully: true, Result: false })
+            _startupSweep = SweepRetention();
+        return _startupSweep ?? Task.FromResult(false);
+    }
+
+    private async Task<bool> SweepRetention()
+    {
+        var swept = false;
+        await Monitor.Enqueue(() =>
         {
-            Retention.Sweep(DateTime.Now);
-            Retention.Trim();
-        }
-        catch (Exception e) { Log($"retention: {e.Message}"); }
+            try
+            {
+                Retention.Sweep(DateTime.Now);
+                swept = true;
+            }
+            catch (Exception e) { Log($"retention: {e.Message}"); }
+            try { Retention.Trim(); }
+            catch (Exception e) { Log($"history trim: {e.GetType().Name}"); }
+        });
+        return swept;
     }
 
     public void OpenSettings(string? tab = null)
@@ -234,14 +253,16 @@ public sealed class AppHost : IDisposable
 
     public void Dispose()
     {
-        try { Monitor.Stop(); } catch { }
+        var pending = Monitor.Stop();
         FastAppend.Dispose();
         DictationHook.Dispose();
         _dictationOverlay?.Close();
         DictationEngine.Dispose();
         Tray?.Dispose();
         MessageWindow.Dispose();
-        Database.Dispose();
+        // Dispose takes the database lock, which a stalled archive can still own.
+        if (pending.IsCompleted) Database.Dispose();
+        else _ = pending.ContinueWith(_ => Database.Dispose(), TaskScheduler.Default);
     }
 
     private static readonly object LogLock = new();

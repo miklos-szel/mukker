@@ -57,6 +57,8 @@ final class ClipboardRetentionService {
         let textRetention: RetentionPeriod
         let imageRetention: RetentionPeriod
         let fileRetention: RetentionPeriod
+        let maxHistoryItems: Int
+        let archiveDirectory: String?
         let keepText: Bool
         let keepImages: Bool
         let keepFiles: Bool
@@ -66,6 +68,8 @@ final class ClipboardRetentionService {
             textRetention = settings.textRetention
             imageRetention = settings.imageRetention
             fileRetention = settings.fileRetention
+            maxHistoryItems = settings.maxHistoryItems
+            archiveDirectory = settings.foreverHistoryEnabled ? settings.foreverHistoryDirectory : nil
             keepText = settings.keepText
             keepImages = settings.keepImages
             keepFiles = settings.keepFiles
@@ -73,31 +77,25 @@ final class ClipboardRetentionService {
     }
 
     func sweepNow() {
-        let settings = ClipboardSettings.shared
-        let now = Date()
-        var didDelete = false
-
-        for kind in ClipKind.allCases {
-            let retention = settings.retention(for: kind)
-            guard let seconds = retention.seconds else { continue } // forever
-            let cutoff = now.addingTimeInterval(-seconds)
-            do {
-                // The repository also removes the deleted rows' on-disk files.
-                let removed = try repository.purgeOlderThan(kind: kind, cutoff: cutoff)
-                if !removed.isEmpty { didDelete = true }
-                // Archive expiring text before the rows disappear.
-                ForeverHistoryArchive.archive(removed)
-            } catch {
-                Log.clipboard.error("Retention sweep failed for \(kind.rawValue, privacy: .public): \(error.localizedDescription)")
+        let policy = ClipboardWriter.Policy(.shared)
+        ClipboardWriter.queue.async { [repository] in
+            var didDelete = false
+            for kind in ClipKind.allCases {
+                do {
+                    let removed = try policy.purge(repository, kind: kind, now: Date())
+                    if !removed.isEmpty { didDelete = true }
+                } catch {
+                    Log.clipboard.error("Retention failed for \(kind.rawValue): \(error.localizedDescription)")
+                }
             }
-        }
-
-        // Refresh the in-memory cache so expired rows disappear from the popup.
-        // Skipped when nothing was deleted — this sweep also runs on every
-        // settings change, and most changes don't affect retention.
-        if didDelete {
-            ClipboardCache.shared.loadAll()
-            Log.clipboard.info("Retention sweep removed expired items")
+            do {
+                if try !policy.trim(repository).isEmpty { didDelete = true }
+            } catch {
+                Log.clipboard.error("History trim failed: \(error.localizedDescription)")
+            }
+            if didDelete {
+                ClipboardWriter.publish { ClipboardCache.shared.loadAll() }
+            }
         }
     }
 }

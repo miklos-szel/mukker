@@ -29,6 +29,85 @@ public sealed class StorageTests : IDisposable
     };
 
     [Fact]
+    public void ExplicitClearArchivesOnlyOnRequestAndPreservesPins()
+    {
+        var t = DateTime.Now;
+        var (pinned, _) = _repo.InsertOrTouch(Text("pin", t), false);
+        _repo.SetPinned(pinned.Id, true);
+        _repo.InsertOrTouch(Text("one", t), false);
+        var dir = Path.Combine(_dir, "archive");
+        Assert.Equal((2, 6L), _repo.Usage());
+        _repo.ClearUnpinned();
+        Assert.False(Directory.Exists(dir));
+        _repo.InsertOrTouch(Text("two", t), false);
+        var invalid = Path.Combine(_dir, "file");
+        File.WriteAllText(invalid, "existing");
+        Assert.ThrowsAny<IOException>(() => _repo.ClearUnpinned(invalid));
+        Assert.Equal(2, _repo.Count());
+        _repo.ClearUnpinned(dir);
+        Assert.Equal("two", File.ReadAllText(Assert.Single(Directory.GetFiles(dir))));
+        Assert.Equal(pinned.Id, Assert.Single(_repo.Page(0, 10)).Id);
+    }
+
+    [Fact]
+    public void FailedTrimPreservesAllVictimsAndRetriesLeadingByteOrderMark()
+    {
+        var t = new DateTime(2026, 1, 1);
+        var first = _repo.InsertOrTouch(Text("\uFEFFfirst", t), false).Item;
+        var second = _repo.InsertOrTouch(Text("second", t.AddSeconds(1)), false).Item;
+        _repo.InsertOrTouch(Text("keep", t.AddSeconds(2)), false);
+        var settings = new ClipboardSettings
+        {
+            ForeverHistoryEnabled = true, ForeverHistoryDirectory = _dir, MaxHistoryItems = 1
+        };
+        var service = new RetentionService(_repo, () => settings);
+        var conflict = Path.Combine(_dir, ForeverHistoryArchive.FileName(second));
+        File.WriteAllText(conflict, "different");
+        Assert.Throws<IOException>(() => service.Trim());
+        Assert.True(service.TrimFailed);
+        Assert.Equal(3, _repo.Count());
+        Assert.Equal("different", File.ReadAllText(conflict));
+        var archived = Path.Combine(_dir, ForeverHistoryArchive.FileName(first));
+        Assert.Equal(System.Text.Encoding.UTF8.GetBytes(first.TextContent!), File.ReadAllBytes(archived));
+        File.Delete(conflict);
+        Assert.Equal(2, service.Trim());
+        Assert.False(service.TrimFailed);
+        Assert.Equal("keep", Assert.Single(_repo.Page(0, 3)).TextContent);
+    }
+
+    [Fact]
+    public void TrimRejectsSupersededLimitAfterArchiving()
+    {
+        var t = new DateTime(2026, 1, 1);
+        var old = _repo.InsertOrTouch(Text("old", t), false).Item;
+        _repo.InsertOrTouch(Text("fresh", t.AddSeconds(1)), false);
+        var store = new SettingsStore(Path.Combine(_dir, "settings.json"));
+        store.Update(s =>
+        {
+            s.Clipboard.MaxHistoryItems = 1;
+            s.Clipboard.ForeverHistoryEnabled = true;
+            s.Clipboard.ForeverHistoryDirectory = _dir;
+        });
+        var file = Path.Combine(_dir, ForeverHistoryArchive.FileName(old));
+        var extend = true;
+        var service = new RetentionService(_repo, () =>
+        {
+            if (extend && File.Exists(file))
+            {
+                extend = false;
+                store.Update(s => s.Clipboard.MaxHistoryItems = 2);
+            }
+            return store.ReadRetentionSettings();
+        });
+        Assert.Equal(0, service.Trim());
+        Assert.True(File.Exists(file));
+        Assert.Equal(2, _repo.Count());
+        store.Update(s => s.Clipboard.MaxHistoryItems = 1);
+        Assert.Equal(1, service.Trim());
+        Assert.Equal("fresh", Assert.Single(_repo.Page(0, 3)).TextContent);
+    }
+
+    [Fact]
     public void MigrationsApplyInOrder()
     {
         Assert.Equal(new[] { "v1", "v2_lastUsed", "v3_richText", "v4_orderIndex" }, _db.AppliedMigrations());
@@ -102,6 +181,38 @@ public sealed class StorageTests : IDisposable
         var file = Directory.GetFiles(archive).Single();
         Assert.Equal("ancient", File.ReadAllText(file));
         Assert.Matches(@"\d{8}-\d{6}_[0-9a-f]{8}\.txt$", file);
+    }
+
+    [Fact]
+    public void SweepRejectsSupersededRetentionAfterArchiving()
+    {
+        var now = new DateTime(2026, 6, 1);
+        var old = _repo.InsertOrTouch(Text("old", now.AddDays(-40)), false).Item;
+        _repo.InsertOrTouch(Text("fresh", now.AddDays(-1)), false);
+        var store = new SettingsStore(Path.Combine(_dir, "settings.json"));
+        store.Update(s =>
+        {
+            s.Clipboard.TextRetention = Retention.Month;
+            s.Clipboard.ForeverHistoryEnabled = true;
+            s.Clipboard.ForeverHistoryDirectory = _dir;
+        });
+        var file = Path.Combine(_dir, ForeverHistoryArchive.FileName(old));
+        var extend = true;
+        var service = new RetentionService(_repo, () =>
+        {
+            if (extend && File.Exists(file))
+            {
+                extend = false;
+                store.Update(s => s.Clipboard.TextRetention = Retention.Year);
+            }
+            return store.ReadRetentionSettings();
+        });
+        Assert.Equal(0, service.Sweep(now));
+        Assert.True(File.Exists(file));
+        Assert.Equal(2, _repo.Count());
+        store.Update(s => s.Clipboard.TextRetention = Retention.Month);
+        Assert.Equal(1, service.Sweep(now));
+        Assert.Equal("fresh", Assert.Single(_repo.Page(0, 3)).TextContent);
     }
 
     [Fact]

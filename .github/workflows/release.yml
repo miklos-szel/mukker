@@ -10,7 +10,11 @@ permissions:
   contents: read
 
 jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
   release:
+    needs: tests
     runs-on: macos-latest
     permissions:
       # Creating the release and pushing the cask update back to main.
@@ -89,6 +93,16 @@ jobs:
       - name: Build DMG
         run: make dmg
 
+      - name: Verify notarization of the release artifact
+        id: notarization
+        if: steps.signing.outputs.signed == 'true'
+        shell: bash
+        run: |
+          if [[ -n "${NOTARY_KEY_PATH:-}" && -n "${NOTARY_KEY_ID:-}" && -n "${NOTARY_ISSUER:-}" ]]; then
+            xcrun stapler validate dist/*.dmg
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Compute checksum
         id: sha
         run: |
@@ -118,11 +132,12 @@ jobs:
             echo
             echo "---"
             echo
-            if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            if [[ "${{ steps.notarization.outputs.verified }}" == "true" ]]; then
               echo "Signed with a Developer ID and notarized by Apple."
+            elif [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+              echo "Signed with a Developer ID. This build has no verified notarization ticket."
             else
-              echo "Ad-hoc signed build. After installing via the DMG, the first launch may be blocked by Gatekeeper —"
-              echo "right-click the app and choose **Open**, or install through the Homebrew cask (which strips the quarantine flag)."
+              echo "Ad-hoc signed build. Gatekeeper may block the first launch."
             fi
             echo
             echo "DMG SHA-256: \`${{ steps.sha.outputs.sha256 }}\`"

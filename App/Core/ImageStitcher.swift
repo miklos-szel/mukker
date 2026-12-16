@@ -8,6 +8,27 @@ import CoreGraphics
 /// capture. **Known limitation:** sticky headers/footers that don't scroll with
 /// the content degrade the row matching and can produce duplicated bands.
 enum ImageStitcher {
+    /// Bounds the 32-bit output independently of the configured row limit.
+    static let maxOutputBytes = 256 * 1_024 * 1_024
+
+    static func heightLimit(width: Int, requestedHeight: Int) -> Int {
+        guard width > 0 else { return 0 }
+        return min(max(0, requestedHeight), maxOutputBytes / 4 / width)
+    }
+
+    /// Retain the earliest new rows when the output would otherwise exceed its limit.
+    static func rowsToAppend(_ newRows: Int, currentHeight: Int, heightLimit: Int) -> Int {
+        guard currentHeight < heightLimit else { return 0 }
+        return min(newRows, heightLimit - currentHeight)
+    }
+
+    /// Copy the rows into a compact allocation. A cropped CGImage alone can retain
+    /// the provider of the entire display or viewport it came from.
+    static func copyRows(_ rows: Range<Int>, from image: CGImage) -> CGImage? {
+        guard let crop = image.cropping(to: CGRect(x: 0, y: rows.lowerBound,
+                                                   width: image.width, height: rows.count)) else { return nil }
+        return verticalStack([crop], width: image.width)
+    }
 
     /// Per-row luminance signatures, indexed **top → bottom** (index 0 is the top
     /// image row). Columns are sampled for speed.
@@ -92,7 +113,7 @@ enum ImageStitcher {
         let totalHeight = strips.reduce(0) { $0 + $1.height }
         guard width > 0, totalHeight > 0,
               let ctx = CGContext(
-                data: nil, width: width, height: totalHeight, bitsPerComponent: 8, bytesPerRow: 0,
+                data: nil, width: width, height: totalHeight, bitsPerComponent: 8, bytesPerRow: width * 4,
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
 

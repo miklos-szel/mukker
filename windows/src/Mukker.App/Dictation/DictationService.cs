@@ -1,10 +1,13 @@
 using System;
+using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Threading;
 using Mukker.App.Dictation.Engine;
+using Mukker.App.Clipboard;
 using Mukker.App.Interop;
+using Mukker.Core.Clipboard;
 using Mukker.Core.Dictation;
 using Mukker.Core.Settings;
 
@@ -40,7 +43,7 @@ internal sealed class DictationService
     private string _modelId;
     private DictationLanguage? _forcedLanguage;
     private DictationLanguage? _pendingLanguage;
-    private IntPtr _target;
+    private Task<Paster.Target?>? _target;
     private int _generation;
 
     public DictationState State { get; private set; } = DictationState.Idle;
@@ -192,9 +195,7 @@ internal sealed class DictationService
             return false;
         }
 
-        // The window to paste into: whatever has focus right now. From the tray menu that is the taskbar, which
-        // is not a target; Deliver() then uses the foreground window of that moment instead.
-        _target = fromMenu && IsShell(Native.GetForegroundWindow()) ? IntPtr.Zero : Native.GetForegroundWindow();
+        _target = fromMenu && IsShell(Native.GetForegroundWindow()) ? null : Paster.Target.CaptureAsync();
 
         _engine.Prewarm(model);
         try
@@ -272,7 +273,7 @@ internal sealed class DictationService
         AppHost.Log($"dictation: recording cancelled: {reason}");
     }
 
-    private void Deliver(string raw)
+    private async void Deliver(string raw)
     {
         var text = DictationText.FinalText(raw, Settings.AppendTrailingSpace);
         if (text.Length == 0)
@@ -280,11 +281,24 @@ internal sealed class DictationService
             ShowNotice("Nothing heard.");
             return;
         }
-        SetState(DictationState.Idle);
-        var target = _target;
-        if (target == IntPtr.Zero || !Native.IsWindow(target)) target = Native.GetForegroundWindow();
-        _host.Paster.PasteText(text, target);
-        PlaySound(DictationCue.Paste);
+        var pendingTarget = _target;
+        _target = null;
+        var generation = _generation;
+        var target = pendingTarget == null ? null : await pendingTarget;
+        if (_generation != generation) return;
+        _host.Paster.PasteText(text, target, completion: result =>
+        {
+            if (_generation != generation) return;
+            if (result.Notice() is { } message)
+            {
+                ShowNotice(message);
+            }
+            else
+            {
+                SetState(DictationState.Idle);
+                PlaySound(DictationCue.Paste);
+            }
+        });
     }
 
     private static bool IsShell(IntPtr hwnd)

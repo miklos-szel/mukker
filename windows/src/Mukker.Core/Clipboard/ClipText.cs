@@ -110,8 +110,18 @@ public static class ForeverHistoryArchive
             if (it.Kind != ClipKind.Text || it.TextContent is null) continue;
             Directory.CreateDirectory(directory);
             var path = Path.Combine(directory, FileName(it));
-            if (File.Exists(path)) continue;
-            File.WriteAllText(path, it.TextContent, new UTF8Encoding(false));
+            if (File.Exists(path))
+            {
+                if (!File.ReadAllBytes(path).AsSpan().SequenceEqual(Encoding.UTF8.GetBytes(it.TextContent))) throw new IOException("An archive file has different content.");
+                continue;
+            }
+            var temp = Path.Combine(directory, Path.GetRandomFileName());
+            try
+            {
+                File.WriteAllText(temp, it.TextContent, new UTF8Encoding(false));
+                File.Move(temp, path);
+            }
+            finally { File.Delete(temp); }
             n++;
         }
         return n;
@@ -133,26 +143,59 @@ public sealed class RetentionService
     public int Sweep(DateTime now)
     {
         var s = _settings();
+        var directory = ArchiveDirectory(s);
         var removed = 0;
         foreach (var kind in new[] { ClipKind.Text, ClipKind.Image, ClipKind.File })
         {
             var span = s.RetentionFor(kind);
             if (span is null) continue;
             var cutoff = now - span.Value;
-            if (s.ForeverHistoryEnabled && kind == ClipKind.Text)
-                ForeverHistoryArchive.Archive(_repo.ExpiredItems(kind, cutoff), s.ForeverHistoryDirectory ?? AppPaths.DefaultForeverHistoryDirectory);
-            removed += _repo.PurgeOlderThan(kind, cutoff).Count;
+            // As in Trim: a policy changed while archiving keeps its rows.
+            bool StillCurrent()
+            {
+                var current = _settings();
+                return current.RetentionFor(kind) == span && ArchiveDirectory(current) == directory;
+            }
+            removed += _repo.PurgeOlderThan(kind, cutoff, directory, StillCurrent).Count;
         }
         return removed;
+    }
+
+    public event Action? TrimStatusChanged;
+    private volatile bool _trimFailed;
+    public bool TrimFailed => _trimFailed;
+
+    private void SetTrimFailed(bool failed)
+    {
+        if (_trimFailed == failed) return;
+        _trimFailed = failed;
+        TrimStatusChanged?.Invoke();
     }
 
     /// <summary>Trims to the max item count, archiving text first if enabled.</summary>
     public int Trim()
     {
         var s = _settings();
-        var removed = _repo.TrimTo(Math.Max(1, s.MaxHistoryItems));
-        if (s.ForeverHistoryEnabled)
-            ForeverHistoryArchive.Archive(removed, s.ForeverHistoryDirectory ?? AppPaths.DefaultForeverHistoryDirectory);
-        return removed.Count;
+        var limit = Math.Max(1, s.MaxHistoryItems);
+        var directory = ArchiveDirectory(s);
+        bool StillCurrent()
+        {
+            var current = _settings();
+            return Math.Max(1, current.MaxHistoryItems) == limit && ArchiveDirectory(current) == directory;
+        }
+        try
+        {
+            var removed = _repo.TrimTo(limit, directory, StillCurrent);
+            if (StillCurrent()) SetTrimFailed(false);
+            return removed.Count;
+        }
+        catch
+        {
+            SetTrimFailed(true);
+            throw;
+        }
     }
+
+    private static string? ArchiveDirectory(ClipboardSettings settings) =>
+        settings.ForeverHistoryEnabled ? settings.ForeverHistoryDirectory ?? AppPaths.DefaultForeverHistoryDirectory : null;
 }

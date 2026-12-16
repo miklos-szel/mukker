@@ -212,12 +212,7 @@ internal sealed class TrayController : IDisposable
         menu.Items.Add(new ToolStripMenuItem("Quit Mukker", null, (_, _) => _host.Quit()));
     }
 
-    private void ClearHistory()
-    {
-        var r = System.Windows.MessageBox.Show("Delete every unpinned item from the clipboard history? Pinned items are kept.",
-            "Clear History", System.Windows.MessageBoxButton.OKCancel, System.Windows.MessageBoxImage.Warning);
-        if (r == System.Windows.MessageBoxResult.OK) _host.Clips.ClearUnpinned();
-    }
+    private void ClearHistory() => _ = Mukker.App.Clipboard.ClearHistoryDialog.Show(_host);
 
     public void Dispose()
     {

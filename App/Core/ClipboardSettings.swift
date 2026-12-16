@@ -113,6 +113,29 @@ final class ClipboardSettings: ObservableObject {
         self.defaults = defaults
     }
 
+    // UserDefaults supports concurrent reads. Workers get only read access
+    // to the deletion policy, so a queued write never owns a stale limit.
+    struct RetentionPolicy: @unchecked Sendable {
+        fileprivate let defaults: UserDefaults
+        var limit: Int { defaults.object(forKey: "maxHistoryItems") as? Int ?? 1000 }
+        func period(for kind: ClipKind) -> RetentionPeriod {
+            let key: String
+            switch kind {
+            case .text: key = "clip.textRetention"
+            case .image: key = "clip.imageRetention"
+            case .file: key = "clip.fileRetention"
+            }
+            return defaults.string(forKey: key).flatMap(RetentionPeriod.init(rawValue:)) ?? .month
+        }
+
+        var archiveEnabled: Bool { defaults.bool(forKey: "clip.foreverHistoryEnabled") }
+        var directory: String {
+            defaults.string(forKey: "clip.foreverHistoryDirectory") ?? AppPaths.defaultForeverHistoryDirectory.path
+        }
+    }
+
+    var retentionPolicy: RetentionPolicy { RetentionPolicy(defaults: defaults) }
+
     // MARK: Generic accessors
 
     private func boolValue(_ key: String, default def: Bool) -> Bool {
@@ -220,15 +243,15 @@ final class ClipboardSettings: ObservableObject {
         set { setBool(newValue, "clip.keepFiles") }
     }
     var textRetention: RetentionPeriod {
-        get { enumValue("clip.textRetention", default: .month) }
+        get { retentionPolicy.period(for: .text) }
         set { setEnum(newValue, "clip.textRetention") }
     }
     var imageRetention: RetentionPeriod {
-        get { enumValue("clip.imageRetention", default: .month) }
+        get { retentionPolicy.period(for: .image) }
         set { setEnum(newValue, "clip.imageRetention") }
     }
     var fileRetention: RetentionPeriod {
-        get { enumValue("clip.fileRetention", default: .month) }
+        get { retentionPolicy.period(for: .file) }
         set { setEnum(newValue, "clip.fileRetention") }
     }
     var moveToTopOnUse: Bool {
@@ -238,7 +261,7 @@ final class ClipboardSettings: ObservableObject {
     /// Maximum number of clipboard items to retain in the database (oldest unpinned
     /// rows are trimmed). Reuses the legacy "maxHistoryItems" key.
     var maxHistoryItems: Int {
-        get { intValue("maxHistoryItems", default: 1000) }
+        get { retentionPolicy.limit }
         set { setInt(newValue, "maxHistoryItems") }
     }
     /// When on, selecting an item sends ⌘V to the previously active app; when off,
@@ -322,11 +345,11 @@ final class ClipboardSettings: ObservableObject {
     /// When on, text items about to be deleted (retention expiry or max-items trim)
     /// are first written as .txt files to `foreverHistoryDirectory`.
     var foreverHistoryEnabled: Bool {
-        get { boolValue("clip.foreverHistoryEnabled", default: false) }
+        get { retentionPolicy.archiveEnabled }
         set { setBool(newValue, "clip.foreverHistoryEnabled") }
     }
     var foreverHistoryDirectory: String {
-        get { defaults.string(forKey: "clip.foreverHistoryDirectory") ?? AppPaths.defaultForeverHistoryDirectory.path }
+        get { retentionPolicy.directory }
         set { objectWillChange.send(); defaults.set(newValue, forKey: "clip.foreverHistoryDirectory") }
     }
 

@@ -146,7 +146,7 @@ final class PopupWindowController {
         if panel.frame.size != size {
             panel.setContentSize(size)
         }
-        applyAppearance(to: panel)
+        panel.appearance = PopupPalette.customAppearance
         centerOnScreen(panel)
         panel.level = .floating
         isShown = true
@@ -231,21 +231,6 @@ final class PopupWindowController {
             if let found = firstTextField(in: sub) { return found }
         }
         return nil
-    }
-
-    /// When the user picks a custom popup background, force the panel's
-    /// appearance to match the background's luminance so the dynamic
-    /// `PopupTheme` text/divider colors resolve with proper contrast (e.g. a
-    /// white background gets dark text even while the system is in dark mode).
-    /// With no custom background, follow the system appearance (`nil`).
-    private func applyAppearance(to panel: NSPanel) {
-        let settings = ClipboardSettings.shared
-        guard settings.popupCustomBackgroundEnabled else {
-            panel.appearance = nil
-            return
-        }
-        let light = settings.popupBackgroundColor.isLight
-        panel.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
     }
 
     private func centerOnScreen(_ panel: NSPanel) {

@@ -1,3 +1,4 @@
+import GRDB
 import XCTest
 @testable import AppCore
 
@@ -14,6 +15,99 @@ final class ClipboardRepositoryTests: XCTestCase {
                  imageWidth: nil, imageHeight: nil, previewText: text,
                  sourceApp: nil, createdAt: createdAt, pinned: pinned,
                  contentHash: hash, lastUsedAt: nil)
+    }
+
+    func testExplicitClearProtectsPinsAndRollsBackOnArchiveFailure() throws {
+        let repo = try makeRepo()
+        _ = try repo.insertIfNew(textItem("private", createdAt: Date(), hash: "a"))
+        _ = try repo.insertIfNew(textItem("pin", createdAt: Date(), pinned: true, hash: "b"))
+        XCTAssertEqual(try repo.usage().bytes, 10)
+        XCTAssertThrowsError(try repo.clearHistory { _ in throw CocoaError(.fileWriteNoPermission) })
+        XCTAssertEqual(try repo.usage().count, 2)
+        var archived = [String]()
+        try repo.clearHistory { archived.append($0.contentHash) }
+        XCTAssertEqual(archived, ["a"])
+        XCTAssertEqual(try repo.recent().map(\.contentHash), ["b"])
+    }
+
+    func testAutomaticDeletionRollsBackOnArchiveFailureOrSupersededLimit() throws {
+        let repo = try makeRepo()
+        let now = Date()
+        _ = try repo.insertIfNew(textItem("older", createdAt: now.addingTimeInterval(-60), hash: "old"))
+        _ = try repo.insertIfNew(textItem("newer", createdAt: now, hash: "new"))
+        func fail(_ victims: [ClipItem]) throws {
+            XCTAssertEqual(victims.map(\.contentHash), ["old"])
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        XCTAssertThrowsError(try repo.trim(to: 1, archive: fail))
+        XCTAssertThrowsError(try repo.purgeOlderThan(kind: .text, cutoff: now.addingTimeInterval(-10), archive: fail))
+        var current = true
+        let trimmed = try repo.trim(to: 1, archive: { _ in current = false }, stillCurrent: { current })
+        XCTAssertTrue(trimmed.isEmpty)
+        XCTAssertEqual(try repo.recent().map(\.contentHash), ["new", "old"])
+    }
+
+    @MainActor
+    func testQueuedPolicyUsesLatestLimitAndSkipsDisabledArchive() throws {
+        let repo = try makeRepo()
+        let suite = "AppTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ClipboardSettings(defaults: defaults)
+        settings.maxHistoryItems = 1
+        let policy = ClipboardWriter.Policy(settings)
+        let now = Date()
+        _ = try repo.insertIfNew(textItem("older", createdAt: now.addingTimeInterval(-60), hash: "old"))
+        _ = try repo.insertIfNew(textItem("newer", createdAt: now, hash: "new"))
+        settings.maxHistoryItems = 2
+        XCTAssertTrue(try policy.trim(repo).isEmpty)
+        settings.maxHistoryItems = 1
+        settings.foreverHistoryDirectory = "/dev/null/archive"
+        settings.foreverHistoryEnabled = true
+        XCTAssertThrowsError(try policy.trim(repo))
+        settings.foreverHistoryEnabled = false
+        XCTAssertEqual(try policy.trim(repo).map(\.contentHash), ["old"])
+    }
+
+    func testMergeRejectsStalePairAndKeepsFragment() throws {
+        let repo = try makeRepo()
+        let now = Date()
+        let target = try XCTUnwrap(repo.insertIfNew(textItem("a", createdAt: now.addingTimeInterval(-1), hash: "a")))
+        let fragment = try XCTUnwrap(repo.insertIfNew(textItem("b", createdAt: now, hash: "b")))
+        let id = try XCTUnwrap(target.id)
+        try repo.updateTextContent(id: id, newContent: "edited", newHash: "edit")
+        XCTAssertNil(try repo.mergeText(target: target, fragment: fragment, merged: "ab", hash: "ab"))
+        try repo.delete(id: id)
+        XCTAssertNil(try repo.mergeText(target: target, fragment: fragment, merged: "ab", hash: "ab"))
+        XCTAssertEqual(try repo.recent().map(\.contentHash), ["b"])
+    }
+
+    func testSourceMarkerCanOnlyAddExclusions() {
+        let ignored: Set<String> = ["secret"]
+        XCTAssertTrue(ClipboardMonitor.excludedSource(foreground: "secret", declared: "editor", ignored: ignored))
+        XCTAssertTrue(ClipboardMonitor.excludedSource(foreground: "editor", declared: "secret", ignored: ignored))
+        XCTAssertFalse(ClipboardMonitor.excludedSource(foreground: "editor", declared: nil, ignored: ignored))
+    }
+
+    func testSearchOldestLongClipAndNewestTranslationSourceWithTenThousandItems() async throws {
+        let database = try AppDatabase(inMemory: true)
+        let repo = ClipboardRepository(database: database)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        try await database.dbQueue.write { db in
+            for index in 0..<10_000 {
+                let preview = "clip \(index)"
+                let text = index == 0 ? String(repeating: "x", count: 4096) + "Őrség" : preview
+                var clip = ClipItem(id: nil, kind: .text, textContent: text,
+                                    previewText: preview, createdAt: start.addingTimeInterval(Double(index)),
+                                    pinned: (1...500).contains(index), contentHash: "h\(index)")
+                try clip.insert(db)
+            }
+        }
+        let page = try await repo.popupPage(query: "őrség", after: nil, limit: 50, inlineBytes: 3072)
+        XCTAssertEqual(page.items.map(\.contentHash), ["h0"])
+        XCTAssertNil(page.items.first?.textContent)
+        XCTAssertFalse(page.hasMore)
+        XCTAssertEqual(try repo.newestText()?.textContent, "clip 9999")
     }
 
     func testRecentOrdersByLastUsedThenCreated() throws {
@@ -128,22 +222,65 @@ final class ClipboardRepositoryTests: XCTestCase {
         try repo.delete(id: try XCTUnwrap(insertedImage.id))
         XCTAssertFalse(FileManager.default.fileExists(atPath: imagePath), "delete(id:) should remove the PNG")
 
-        let cleared = try repo.clearAll()
-        XCTAssertEqual(cleared.count, 1)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: rtfPath), "clearAll should remove the RTF")
+        try repo.clearHistory(archive: nil)
+        XCTAssertTrue(try repo.recent().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rtfPath), "clearHistory should remove the RTF")
     }
 
-    func testSetRichTextPathUpdatesExistingRow() throws {
+    func testDelayedFormattingRequiresOriginalHashAndEmptyPath() throws {
         let repo = try makeRepo()
-        let item = try XCTUnwrap(try repo.insertIfNew(textItem("plain first", createdAt: Date(), hash: "pf")))
-        let id = try XCTUnwrap(item.id)
-
-        try repo.setRichTextPath(id: id, path: "/tmp/pf.rtf")
-        XCTAssertEqual(try repo.fetchOne(id: id)?.richTextPath, "/tmp/pf.rtf")
-        XCTAssertEqual(try repo.fetchOne(id: id)?.textContent, "plain first", "only the path changes")
-
-        try repo.setRichTextPath(id: id, path: nil)
+        let row = try XCTUnwrap(repo.insertIfNew(textItem("plain", createdAt: Date(), hash: "plain")))
+        let id = try XCTUnwrap(row.id)
+        let path = "/tmp/plain.rtf"
+        XCTAssertThrowsError(try repo.attachRichText(id: id, hash: "plain", path: path) {
+            throw CocoaError(.fileWriteNoPermission)
+        })
         XCTAssertNil(try repo.fetchOne(id: id)?.richTextPath)
+        XCTAssertTrue(try repo.attachRichText(id: id, hash: "plain", path: path) {})
+        XCTAssertFalse(try repo.attachRichText(id: id, hash: "plain", path: "/tmp/later.rtf") {
+            XCTFail("Already formatted rows must not write a second file")
+        })
+        try repo.clearFailedRichText(id: id, hash: "other", path: path)
+        XCTAssertEqual(try repo.fetchOne(id: id)?.richTextPath, path)
+        try repo.clearFailedRichText(id: id, hash: "plain", path: path)
+        try repo.updateTextContent(id: id, newContent: "merged", newHash: "merged")
+        XCTAssertFalse(try repo.attachRichText(id: id, hash: "plain", path: path) {
+            XCTFail("Stale formatting must not write a file")
+        })
+        XCTAssertNil(try repo.fetchOne(id: id)?.richTextPath)
+    }
+
+    @MainActor
+    func testQueuedPurgeReadsCurrentPeriodAndRechecksAfterArchiving() throws {
+        let suite = "AppTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ClipboardSettings(defaults: defaults)
+        let repo = try makeRepo()
+        let now = Date()
+        for kind in ClipKind.allCases {
+            _ = try repo.insertIfNew(textItem("old", kind: kind, createdAt: now.addingTimeInterval(-172800),
+                                              hash: kind.rawValue))
+        }
+        settings.textRetention = .day
+        settings.imageRetention = .day
+        settings.fileRetention = .day
+        let policy = ClipboardWriter.Policy(settings)
+        settings.textRetention = .forever
+        settings.imageRetention = .week
+        settings.fileRetention = .forever
+        for kind in ClipKind.allCases {
+            XCTAssertTrue(try policy.purge(repo, kind: kind, now: now).isEmpty)
+        }
+        settings.textRetention = .day
+        let retention = settings.retentionPolicy
+        let removed = try repo.purgeOlderThan(kind: .text, cutoff: now.addingTimeInterval(-86400),
+            archive: { _ in defaults.set(RetentionPeriod.forever.rawValue, forKey: "clip.textRetention") },
+            stillCurrent: { retention.period(for: .text) == .day })
+        XCTAssertTrue(removed.isEmpty)
+        XCTAssertEqual(try repo.usage().unpinned, 3)
+        settings.textRetention = .day
+        XCTAssertEqual(try policy.purge(repo, kind: .text, now: now).map(\.contentHash), ["text"])
     }
 
     func testOrphanSweepDeletesOnlyUnreferencedFiles() throws {

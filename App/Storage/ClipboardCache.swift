@@ -15,6 +15,7 @@ final class ClipboardCache: ObservableObject {
 
     /// Maximum number of items kept resident.
     let maxResident: Int = 500
+    private(set) var mayHaveOlderItems = false
 
     @Published private(set) var items: [ClipItem] = [] {
         didSet { searchKeys = nil }
@@ -41,6 +42,7 @@ final class ClipboardCache: ObservableObject {
     }
 
     private let repo: ClipboardRepository
+    private var loadedCursors: [Int64: (date: Date, cursor: ClipboardRepository.HistoryCursor)] = [:]
 
     init(repository: ClipboardRepository = ClipboardRepository()) {
         self.repo = repository
@@ -48,11 +50,29 @@ final class ClipboardCache: ObservableObject {
 
     func loadAll() {
         do {
-            let recent = try repo.recent(limit: maxResident)
-            self.items = recent.map { stripLargeText($0) }
+            let recent = try repo.recentForPopup(limit: maxResident + 1, inlineBytes: textInlineThreshold)
+            mayHaveOlderItems = recent.count > maxResident
+            let resident = recent.prefix(maxResident)
+            loadedCursors = Dictionary(uniqueKeysWithValues: resident.map { row in
+                (row.cursor.id, (row.item.lastUsedAt ?? row.item.createdAt, row.cursor))
+            })
+            items = resident.map(\.item)
         } catch {
             Log.clipboard.error("ClipboardCache loadAll failed: \(error.localizedDescription)")
         }
+    }
+
+    func popupCursor(for item: ClipItem) -> ClipboardRepository.HistoryCursor? {
+        guard let id = item.id else { return nil }
+        let loaded = loadedCursors[id]
+        let date = item.lastUsedAt ?? item.createdAt
+        let storedCursor = loaded?.date == date ? loaded?.cursor : nil
+        return ClipboardRepository.HistoryCursor(item: item, storedCursor: storedCursor)
+    }
+
+    func popupPage(query: String, after: ClipboardRepository.HistoryCursor?,
+                   limit: Int) async throws -> ClipboardRepository.HistoryPage {
+        try await repo.popupPage(query: query, after: after, limit: limit, inlineBytes: textInlineThreshold)
     }
 
     /// Insert a newly captured item at the front. Pinned items stay above unpinned by sort.
@@ -61,6 +81,7 @@ final class ClipboardCache: ObservableObject {
         next.insert(stripLargeText(item), at: 0)
         Self.resort(&next)
         if next.count > maxResident {
+            mayHaveOlderItems = true
             next.removeLast(next.count - maxResident)
         }
         items = next
@@ -92,6 +113,28 @@ final class ClipboardCache: ObservableObject {
         next[idx].lastUsedAt = Date()
         Self.resort(&next)
         items = next
+    }
+
+    /// Formatting may finish after a merge, pin or paste has been published.
+    func attachRichText(id: Int64, hash: String, path: String) {
+        guard let index = items.firstIndex(where: { $0.id == id }),
+              items[index].contentHash == hash, items[index].richTextPath == nil else { return }
+        items[index].richTextPath = path
+    }
+
+    func refreshDuplicate(_ saved: ClipItem, moveToTop: Bool) {
+        guard let id = saved.id else { return }
+        guard let original = items.first(where: { $0.id == id }) else {
+            if moveToTop { insertNew(saved) }
+            return
+        }
+        guard original.contentHash == saved.contentHash else { return }
+        var current = original
+        if current.richTextPath == nil { current.richTextPath = saved.richTextPath }
+        if moveToTop, saved.effectiveTimestamp > current.effectiveTimestamp {
+            current.lastUsedAt = saved.lastUsedAt
+        }
+        if current != original { update(current) }
     }
 
     func update(_ item: ClipItem) {
@@ -133,9 +176,7 @@ final class ClipboardCache: ObservableObject {
             if let t = item.textContent { return t }
             guard let id = item.id else { return nil }
             do {
-                if let full = try repo.fetchOne(id: id) {
-                    return full.textContent
-                }
+                return try repo.textContent(id: id)
             } catch {
                 Log.clipboard.error("fullText fetch failed: \(error.localizedDescription)")
             }
@@ -159,8 +200,10 @@ final class ClipboardCache: ObservableObject {
     private static func resort(_ list: inout [ClipItem]) {
         list.sort { a, b in
             if a.pinned != b.pinned { return a.pinned && !b.pinned }
-            // Use the effective timestamp so a used (bumped) item rises to the top.
-            return a.effectiveTimestamp > b.effectiveTimestamp
+            let aDate = a.lastUsedAt ?? a.createdAt
+            let bDate = b.lastUsedAt ?? b.createdAt
+            if aDate != bDate { return aDate > bDate }
+            return (a.id ?? 0) > (b.id ?? 0)
         }
     }
 }
