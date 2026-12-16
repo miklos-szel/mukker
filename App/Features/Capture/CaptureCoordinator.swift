@@ -28,7 +28,8 @@ final class CaptureCoordinator {
         guard ensurePermission() else { return }
         isCapturing = true
 
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
                 if area {
                     let captures = try await ScreenCaptureService.shared.captureAllDisplays()

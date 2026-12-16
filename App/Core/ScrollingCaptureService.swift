@@ -13,6 +13,7 @@ final class ScrollingCaptureService {
 
     private let overlay = SelectionOverlayController()
     private(set) var isCapturing = false
+    private var finishRequested = false
 
     /// Hard caps so a runaway page can't loop forever.
     private let maxIterations = 400
@@ -25,16 +26,17 @@ final class ScrollingCaptureService {
         ) else { return }
 
         isCapturing = true
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
                 let captures = try await ScreenCaptureService.shared.captureAllDisplays()
-                overlay.present(captures: captures) { [weak self] result in
+                overlay.present(captures: captures, activateApp: false) { [weak self] result in
                     guard let self else { return }
                     guard let (capture, pixelRect) = result, pixelRect.width > 8, pixelRect.height > 8 else {
                         self.isCapturing = false
                         return
                     }
-                    Task { await self.run(capture: capture, pixelRect: pixelRect) }
+                    self.startScrolling(capture: capture, pixelRect: pixelRect)
                 }
             } catch {
                 Log.capture.error("scrolling capture setup failed: \(error.localizedDescription, privacy: .public)")
@@ -43,86 +45,154 @@ final class ScrollingCaptureService {
         }
     }
 
-    private func run(capture: DisplayCapture, pixelRect: CGRect) async {
-        defer { isCapturing = false }
-        let settings = CaptureSettings.shared
+    private func startScrolling(capture: DisplayCapture, pixelRect: CGRect) {
         let scale = capture.scale
-
-        // Region in display points (top-left origin) for the capturer's sourceRect.
-        let regionPoints = CGRect(x: pixelRect.minX / scale, y: pixelRect.minY / scale,
-                                  width: pixelRect.width / scale, height: pixelRect.height / scale)
-
-        // Seed the first strip from the overlay-free image frozen at selection
-        // time. Capturing a live frame for the top band would catch the selection
-        // overlay before it finishes tearing down, leaving it dimmed/blurry.
-        guard let firstFrame = capture.image.cropping(to: pixelRect) else {
-            Log.capture.error("scrolling capture: could not crop the initial frame")
+        let displayID = capture.displayID
+        let screenFrame = capture.screen.visibleFrame
+        let displayFrame = capture.screen.frame
+        let clippedRect = pixelRect.intersection(CGRect(x: 0, y: 0,
+                                                        width: capture.image.width, height: capture.image.height))
+        guard !clippedRect.isEmpty else {
+            isCapturing = false
             return
         }
+        let settings = CaptureSettings.shared
+        let limit = ImageStitcher.heightLimit(width: Int(clippedRect.width), requestedHeight: settings.scrollMaxHeight)
+        // Use the frozen frame for the top band and release the full display
+        // image before scrolling. Cap the first strip before copying it.
+        let firstHeight = ImageStitcher.rowsToAppend(Int(clippedRect.height), currentHeight: 0, heightLimit: limit)
+        let firstRect = CGRect(x: clippedRect.minX, y: clippedRect.minY, width: clippedRect.width,
+                               height: CGFloat(firstHeight))
+        guard firstHeight > 0, let crop = capture.image.cropping(to: firstRect),
+              let firstFrame = ImageStitcher.copyRows(0..<firstHeight, from: crop) else {
+            Log.capture.error("scrolling capture: could not crop the initial frame")
+            isCapturing = false
+            return
+        }
+        let region = CGRect(x: clippedRect.minX / scale, y: clippedRect.minY / scale,
+                            width: clippedRect.width / scale, height: clippedRect.height / scale)
+        let delay = settings.scrollSettleDelay
+        Task {
+            let image = await run(firstFrame: firstFrame, limit: limit, region: region, displayID: displayID,
+                                  displayFrame: displayFrame, visibleFrame: screenFrame, delay: delay)
+            isCapturing = false
+            if let image { onComplete?(image, scale) }
+        }
+    }
+
+    private func run(firstFrame: CGImage, limit: Int, region: CGRect, displayID: CGDirectDisplayID,
+                     displayFrame: CGRect, visibleFrame: CGRect, delay: TimeInterval) async -> CGImage? {
         let pixelWidth = firstFrame.width
         let pixelHeight = firstFrame.height
+        guard pixelHeight < limit else { return firstFrame }
 
-        // Move the cursor over the region so scroll events land on the right view;
-        // remember where it was so it can be put back when the capture finishes.
-        let savedCursor = CGEvent(source: nil)?.location
-        let bounds = CGDisplayBounds(capture.displayID)
-        let cursor = CGPoint(x: bounds.minX + regionPoints.midX, y: bounds.minY + regionPoints.midY)
-        CGWarpMouseCursorPosition(cursor)
-        defer { if let savedCursor { CGWarpMouseCursorPosition(savedCursor) } }
+        finishRequested = false
+        let handleEscape: (NSEvent) -> Bool = { [weak self] event in
+            guard event.keyCode == 53 else { return false }
+            MainActor.assumeIsolated { self?.finishRequested = true }
+            return true
+        }
+        let monitors = [
+            NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { _ = handleEscape($0) },
+            NSEvent.addLocalMonitorForEvents(matching: .keyDown) { handleEscape($0) ? nil : $0 }
+        ].compactMap { $0 }
+        defer { monitors.forEach(NSEvent.removeMonitor) }
 
-        guard let capturer = try? await ScreenCaptureService.shared.regionCapturer(displayID: capture.displayID) else {
+        let desktopRegion = CGRect(x: displayFrame.minX + region.minX, y: displayFrame.maxY - region.maxY,
+                                   width: region.width, height: region.height)
+        let progress = ScrollingCaptureProgress(visibleFrame: visibleFrame, avoiding: desktopRegion)
+        defer { progress.orderOut(nil) }
+        progress.update(height: pixelHeight, limit: limit)
+        progress.orderFrontRegardless()
+
+        let capturer: ScreenCaptureService.RegionCapturer
+        do {
+            let excluded = progress.frame.intersects(desktopRegion) ? CGWindowID(progress.windowNumber) : nil
+            capturer = try await ScreenCaptureService.shared.regionCapturer(displayID: displayID, excludingWindow: excluded)
+        } catch ScreenCaptureError.windowNotFound {
+            // ScreenCaptureKit may omit a window that has only just been shown.
+            // Hide the indicator if an overlapping window cannot be excluded.
+            progress.orderOut(nil)
+            guard let fallback = try? await ScreenCaptureService.shared.regionCapturer(displayID: displayID) else {
+                return firstFrame
+            }
+            capturer = fallback
+        } catch {
             Log.capture.error("scrolling capture: could not build region capturer")
-            return
+            return firstFrame
         }
 
-        let stepPoints = max(40, regionPoints.height * 0.85)
-        var strips: [CGImage] = [firstFrame]
         var previousSignatures = await Task.detached(priority: .userInitiated) {
             ImageStitcher.rowSignatures(firstFrame)
         }.value
+        guard !finishRequested, !previousSignatures.isEmpty else { return firstFrame }
+
+        let savedCursor = CGEvent(source: nil)?.location
+        let bounds = CGDisplayBounds(displayID)
+        let cursor = CGPoint(x: bounds.minX + region.midX, y: bounds.minY + region.midY)
+        CGWarpMouseCursorPosition(cursor)
+        func cursorIsOverTarget() -> Bool {
+            guard let position = CGEvent(source: nil)?.location else { return false }
+            return abs(position.x - cursor.x) <= 2 && abs(position.y - cursor.y) <= 2
+        }
+        defer {
+            if let savedCursor, cursorIsOverTarget() { CGWarpMouseCursorPosition(savedCursor) }
+        }
+
+        let stepPoints = max(1, Int(region.height * 0.8))
+        let settleDelay = delay.isFinite ? min(max(0.05, delay), 0.30) : 0.15
+        var strips = [firstFrame]
         var totalHeight = pixelHeight
         var staleCount = 0
 
         for _ in 0..<maxIterations {
-            postScroll(byPoints: -Int(stepPoints))
-            try? await Task.sleep(for: .seconds(settings.scrollSettleDelay))
+            guard !finishRequested, cursorIsOverTarget() else { break }
+            postScroll(byPoints: -stepPoints)
+            try? await Task.sleep(for: .seconds(settleDelay))
 
-            guard let frame = try? await capturer.capture(
-                sourceRect: regionPoints,
-                pixelSize: CGSize(width: pixelWidth, height: pixelHeight)) else { break }
+            guard !finishRequested, cursorIsOverTarget(),
+                  let frame = try? await capturer.capture(sourceRect: region,
+                                                         pixelSize: CGSize(width: pixelWidth, height: pixelHeight)),
+                  frame.width == pixelWidth, frame.height == pixelHeight else { break }
 
             let baseSigs = previousSignatures
-            let (signatures, advanced) = await Task.detached(priority: .userInitiated) {
+            let remainingHeight = limit - totalHeight
+            let (signatures, advanced, strip) = await Task.detached(priority: .userInitiated) {
                 let sigs = ImageStitcher.rowSignatures(frame)
                 let dist = ImageStitcher.scrollDistance(base: baseSigs, next: sigs, maxStep: pixelHeight)
-                return (sigs, dist)
+                let count = ImageStitcher.rowsToAppend(dist, currentHeight: 0, heightLimit: remainingHeight)
+                let start = pixelHeight - dist
+                let strip = dist > 1 ? ImageStitcher.copyRows(start..<(start + count), from: frame) : nil
+                return (sigs, dist, strip)
             }.value
+            guard !finishRequested, cursorIsOverTarget() else { break }
             if advanced <= 1 {
                 staleCount += 1
                 if staleCount >= 2 { break }   // bottom reached
                 continue
             }
+            guard let strip else { break }
             staleCount = 0
-            let stripRect = CGRect(x: 0, y: pixelHeight - advanced, width: pixelWidth, height: advanced)
-            if let strip = frame.cropping(to: stripRect) {
-                strips.append(strip)
-                totalHeight += advanced
-            }
+            strips.append(strip)
+            totalHeight += strip.height
             previousSignatures = signatures
+            progress.update(height: totalHeight, limit: limit)
 
-            if totalHeight >= settings.scrollMaxHeight { break }
+            if totalHeight == limit { break }
         }
 
+        if strips.count == 1 { return firstFrame }
+        progress.finishing(height: totalHeight)
         let finalStrips = strips
         let stitched = await Task.detached(priority: .userInitiated) {
             ImageStitcher.verticalStack(finalStrips, width: pixelWidth)
         }.value
         guard let stitched else {
             Log.capture.error("scrolling capture: nothing to stitch")
-            return
+            return firstFrame
         }
         Log.capture.info("scrolling capture stitched \(stitched.width)×\(stitched.height)px from \(strips.count) frames")
-        onComplete?(stitched, scale)
+        return stitched
     }
 
     /// Post a vertical scroll-wheel event at the current cursor. Negative scrolls
@@ -131,5 +201,48 @@ final class ScrollingCaptureService {
         guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
                                   wheelCount: 1, wheel1: Int32(points), wheel2: 0, wheel3: 0) else { return }
         event.post(tap: .cghidEventTap)
+    }
+}
+
+/// A click-through status panel. Prefer a corner outside the selection so
+/// ScreenCaptureKit only needs to exclude the panel for near-fullscreen regions.
+private final class ScrollingCaptureProgress: NSPanel {
+    private let label = NSTextField(labelWithString: "")
+
+    init(visibleFrame: CGRect, avoiding region: CGRect) {
+        let width: CGFloat = 300
+        let height: CGFloat = 36
+        let inset: CGFloat = 8
+        let corners = [
+            CGPoint(x: visibleFrame.midX - width / 2, y: visibleFrame.minY + inset),
+            CGPoint(x: visibleFrame.minX + inset, y: visibleFrame.minY + inset),
+            CGPoint(x: visibleFrame.maxX - width - inset, y: visibleFrame.minY + inset),
+            CGPoint(x: visibleFrame.minX + inset, y: visibleFrame.maxY - height - inset),
+            CGPoint(x: visibleFrame.maxX - width - inset, y: visibleFrame.maxY - height - inset)
+        ]
+        let frames = corners.map { CGRect(origin: $0, size: CGSize(width: width, height: height)) }
+        super.init(contentRect: frames.first { !$0.intersects(region) } ?? frames[0],
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        hidesOnDeactivate = false
+        ignoresMouseEvents = true
+        hasShadow = false
+        animationBehavior = .none
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        backgroundColor = .windowBackgroundColor
+
+        label.frame = CGRect(x: inset, y: 10, width: width - 2 * inset, height: 18)
+        label.alignment = .center
+        label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        contentView?.addSubview(label)
+    }
+
+    func update(height: Int, limit: Int) {
+        label.stringValue = "\(height.formatted()) / \(limit.formatted()) px  •  Esc to finish"
+    }
+
+    func finishing(height: Int) {
+        label.stringValue = "Stitching \(height.formatted()) px…"
     }
 }

@@ -61,7 +61,7 @@ struct CapturePane: View {
 #endif
             }
 
-            Section("Scrolling capture") {
+            Section {
                 LabeledContent("Max height") {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         TextField("Max height", value: clampedMaxHeight, format: .number)
@@ -87,6 +87,10 @@ struct CapturePane: View {
                     .frame(width: 220)
                     .accessibilityLabel("Scrolling speed")
                 }
+            } header: {
+                Text("Scrolling capture")
+            } footer: {
+                SettingsFootnote("Press Esc to finish early. Wide captures may stop below the selected height to keep the output bitmap within 256 MiB.")
             }
 
             Section("Annotation defaults") {

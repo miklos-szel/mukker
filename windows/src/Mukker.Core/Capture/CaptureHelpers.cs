@@ -24,6 +24,16 @@ public static class ExportNaming
 /// </summary>
 public static class ImageStitcher
 {
+    /// <summary>Bounds the 32-bit output independently of the configured row limit.</summary>
+    public const int MaxOutputBytes = 256 * 1024 * 1024;
+
+    public static int HeightLimit(int width, int requestedHeight) =>
+        width > 0 ? Math.Min(Math.Max(0, requestedHeight), MaxOutputBytes / 4 / width) : 0;
+
+    /// <summary>Retains the earliest new rows when the output would otherwise exceed its limit.</summary>
+    public static int RowsToAppend(int newRows, int currentHeight, int heightLimit) =>
+        currentHeight < heightLimit ? Math.Min(newRows, heightLimit - currentHeight) : 0;
+
     /// <summary>
     /// Per-row signature: the luminance of every <paramref name="step"/>-th pixel. <paramref name="bgra"/> is
     /// a top-down 32bpp BGRA buffer.

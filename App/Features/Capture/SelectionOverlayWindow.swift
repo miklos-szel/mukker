@@ -35,7 +35,7 @@ final class SelectionOverlayController {
 
     /// Shows one overlay per display. `completion` receives the chosen display
     /// capture plus the selected rect in image pixels, or nil if cancelled.
-    func present(captures: [DisplayCapture],
+    func present(captures: [DisplayCapture], activateApp: Bool = true,
                  completion: @escaping ((DisplayCapture, CGRect)?) -> Void) {
         self.completion = completion
         let showMagnifier = CaptureSettings.shared.showMagnifier
@@ -50,10 +50,13 @@ final class SelectionOverlayController {
                 }
             }
             windows.append(window)
-            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
         }
-        NSApp.activate(ignoringOtherApps: true)
-        windows.first?.makeKey()
+        if activateApp { NSApp.activate(ignoringOtherApps: true) }
+        let mouse = NSEvent.mouseLocation
+        let keyWindow = windows.first { $0.frame.contains(mouse) } ?? windows.first
+        keyWindow?.makeKey()
+        keyWindow?.makeFirstResponder(keyWindow?.contentView)
     }
 
     private func finish(_ result: (DisplayCapture, CGRect)?) {

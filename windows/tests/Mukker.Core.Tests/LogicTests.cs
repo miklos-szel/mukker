@@ -324,6 +324,25 @@ public class CaptureTests
         Assert.Equal(76, sig[0][0]);
         Assert.Equal(0, sig[1][1]);
     }
+
+    [Theory]
+    [InlineData(100, 1_000, 1_000)]
+    [InlineData(4_096, 100_000, 16_384)]
+    [InlineData(0, 100_000, 0)]
+    [InlineData(int.MaxValue, int.MaxValue, 0)]
+    public void ScrollHeightUsesTheSmallerHeightAndByteLimits(int width, int requestedHeight, int limit)
+    {
+        Assert.Equal(limit, ImageStitcher.HeightLimit(width, requestedHeight));
+    }
+
+    [Theory]
+    [InlineData(100, 0, 80, 80)]
+    [InlineData(30, 93, 100, 7)]
+    [InlineData(30, 100, 100, 0)]
+    public void InitialAndFinalStripsStopAtTheHeightLimit(int newRows, int height, int limit, int retainedRows)
+    {
+        Assert.Equal(retainedRows, ImageStitcher.RowsToAppend(newRows, height, limit));
+    }
 }
 
 public class TranslationPanelSettingsTests
