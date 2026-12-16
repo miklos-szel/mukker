@@ -44,7 +44,8 @@ Builds for Windows on ARM (arm64) and x64.
   - Ignores copies from listed apps (password managers preloaded).
   - Ignores copies that apps mark as excluded from clipboard history.
   - Ignores copies from password-manager browser extensions.
-- **Forever history** (optional) archives text items as `.txt` files before they are deleted.
+- **Forever history** (optional) archives expired and trimmed text as `.txt` files. When clearing
+  manually, choose whether to archive first. Existing archive files and pinned items stay.
 - Popup size as a share of the screen, plus a custom background and bezel colour.
 
 ### Capture & annotation
@@ -55,7 +56,7 @@ Builds for Windows on ARM (arm64) and x64.
   - offers an optional magnifier with a colour readout
 - **Fullscreen** (Ctrl+Shift+3) captures the monitor under the mouse.
 - **Scrolling capture** (Ctrl+Shift+5) — select an area; Mukker scrolls it and stitches the frames.
-  Press Esc to stop early.
+  Press Esc to finish early. The output bitmap is limited to 256 MiB.
 - **Editor tools:**
   - **Shapes:** arrow, line, rectangle, rounded rectangle, ellipse.
   - **Freehand:** pen.
@@ -83,12 +84,13 @@ Builds for Windows on ARM (arm64) and x64.
   **Settings → Translate → Default target**.
 - **The source:** the text selected in the focused app, read through UI Automation (never a
   simulated Ctrl+C) and then copied, so it lands in the clipboard history beside its translation
-  (switch that off in **Settings → Translate**). With nothing selected (or in an app that doesn't expose its selection), it uses the
-  newest clipboard history item. Chromium-based browsers (Chrome, Edge, Brave…) and Electron apps
+  (switch that off in **Settings → Translate**). With no selection, it uses the newest text in history.
+  If the app is ignored or the selection cannot be read reliably, Mukker asks first. Chromium-based browsers (Chrome, Edge, Brave…) and Electron apps
   (VS Code, Slack…) build their accessibility data only when asked, so the first press in such an
   app shows "Reading the selection…" for a second or two.
 - **The translation service:** the **Codex CLI** (ChatGPT, the default) or the **Claude Code CLI**,
-  signed in with your own subscription. Mukker stores no API key.
+  signed in with your own subscription. Mukker asks before sending your first translation to
+  each provider. Mukker stores no API key.
 - **The result** shows in a floating panel and is copied to the clipboard. Its buttons:
   - **Copy**
   - **Translate to English / Hungarian / German** (Ctrl+Enter repeats the current language)
@@ -107,8 +109,8 @@ Builds for Windows on ARM (arm64) and x64.
 ### Dictation
 
 - **Hold Ctrl+Win, speak, let go**: the speech is transcribed **on your PC** and typed into the
-  app in front. The text also stays on the clipboard and in the history, so a paste that lands in
-  the wrong place is never lost.
+  app in front. The text stays on the clipboard and can be recorded in history. If the
+  target changes, Mukker skips the automatic paste and tells you.
 - **Activation:** held for at least 0.3 s it is push-to-talk; a short tap keeps listening until the
   next press. Push-to-talk only and tap-to-toggle only are options, and a custom shortcut can
   replace Ctrl+Win.

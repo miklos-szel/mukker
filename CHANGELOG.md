@@ -3,6 +3,27 @@
 All notable changes to Mukker are documented here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.7.0] - 2026-12-16
+
+### Changed
+- Translation asks before using clipboard history when the selection is unavailable or the source
+  is excluded. Confirm the first request to each provider before sending text.
+- The clipboard popup and dictation check the destination and clipboard again before pasting.
+  If a paste is skipped, a short message explains why.
+- Clipboard settings show the number and size of stored items. With Forever History enabled,
+  choose whether to archive text when clearing history. Pinned items and existing archives stay.
+- Scrolling capture shows progress. Press Esc to finish early. Wide captures may stop before the
+  selected height to keep the output bitmap within 256 MiB.
+- The Windows port advances to 0.2.0 with the same privacy, search and capture improvements.
+
+### Fixed
+- Search and browse the full retained clipboard history on macOS, including long text beyond the
+  preview. The popup distinguishes empty history from an unsuccessful search.
+- Clipboard processing and expiry run in the background. Reducing the history limit on macOS
+  now triggers cleanup without waiting for another copy.
+- Popup shortcuts, row activation with VoiceOver, Reduce Motion and custom background contrast
+  are improved.
+
 ## [1.6.2] - 2026-12-15
 
 ### Changed
