@@ -395,8 +395,8 @@ public sealed class ClipboardRepository
             p.AddWithValue("$c", DbTime.ToDb(cutoff));
         });
 
-    public List<ClipItem> PurgeOlderThan(ClipKind kind, DateTime cutoff, string? archiveDirectory = null) =>
-        DeleteRows(() => ExpiredItems(kind, cutoff), archiveDirectory);
+    public List<ClipItem> PurgeOlderThan(ClipKind kind, DateTime cutoff, string? archiveDirectory = null, Func<bool>? stillCurrent = null) =>
+        DeleteRows(() => ExpiredItems(kind, cutoff), archiveDirectory, stillCurrent);
 
     // Selection and deletion must share the same lock. The user can pin a
     // clip on the UI thread while background retention is in progress.

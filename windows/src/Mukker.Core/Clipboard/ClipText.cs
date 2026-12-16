@@ -143,13 +143,20 @@ public sealed class RetentionService
     public int Sweep(DateTime now)
     {
         var s = _settings();
+        var directory = ArchiveDirectory(s);
         var removed = 0;
         foreach (var kind in new[] { ClipKind.Text, ClipKind.Image, ClipKind.File })
         {
             var span = s.RetentionFor(kind);
             if (span is null) continue;
             var cutoff = now - span.Value;
-            removed += _repo.PurgeOlderThan(kind, cutoff, ArchiveDirectory(s)).Count;
+            // As in Trim: a policy changed while archiving keeps its rows.
+            bool StillCurrent()
+            {
+                var current = _settings();
+                return current.RetentionFor(kind) == span && ArchiveDirectory(current) == directory;
+            }
+            removed += _repo.PurgeOlderThan(kind, cutoff, directory, StillCurrent).Count;
         }
         return removed;
     }

@@ -184,6 +184,38 @@ public sealed class StorageTests : IDisposable
     }
 
     [Fact]
+    public void SweepRejectsSupersededRetentionAfterArchiving()
+    {
+        var now = new DateTime(2026, 6, 1);
+        var old = _repo.InsertOrTouch(Text("old", now.AddDays(-40)), false).Item;
+        _repo.InsertOrTouch(Text("fresh", now.AddDays(-1)), false);
+        var store = new SettingsStore(Path.Combine(_dir, "settings.json"));
+        store.Update(s =>
+        {
+            s.Clipboard.TextRetention = Retention.Month;
+            s.Clipboard.ForeverHistoryEnabled = true;
+            s.Clipboard.ForeverHistoryDirectory = _dir;
+        });
+        var file = Path.Combine(_dir, ForeverHistoryArchive.FileName(old));
+        var extend = true;
+        var service = new RetentionService(_repo, () =>
+        {
+            if (extend && File.Exists(file))
+            {
+                extend = false;
+                store.Update(s => s.Clipboard.TextRetention = Retention.Year);
+            }
+            return store.ReadRetentionSettings();
+        });
+        Assert.Equal(0, service.Sweep(now));
+        Assert.True(File.Exists(file));
+        Assert.Equal(2, _repo.Count());
+        store.Update(s => s.Clipboard.TextRetention = Retention.Month);
+        Assert.Equal(1, service.Sweep(now));
+        Assert.Equal("fresh", Assert.Single(_repo.Page(0, 3)).TextContent);
+    }
+
+    [Fact]
     public void SearchIsCaseInsensitiveSubstringAndEscapesWildcards()
     {
         var t0 = new DateTime(2026, 1, 1);
