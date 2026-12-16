@@ -14,6 +14,7 @@ final class ClipboardMonitor {
     private var activationObserver: NSObjectProtocol?
     private var lastForegroundApp: String?
     private var excludedChangeCount: Int?
+    private var activationChangeCount = 0
 
     init(repository: ClipboardRepository = ClipboardRepository()) {
         self.repository = repository
@@ -22,6 +23,7 @@ final class ClipboardMonitor {
     func start() {
         stop()
         lastForegroundApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        activationChangeCount = NSPasteboard.general.changeCount
         // A copy in an ignored app may still be pending at the next poll.
         // Remember that change when the user switches away from the app.
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -30,10 +32,11 @@ final class ClipboardMonitor {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let count = NSPasteboard.general.changeCount
-                if count != self.lastChangeCount, let previous = self.lastForegroundApp,
+                if count != self.activationChangeCount, count != self.lastChangeCount, let previous = self.lastForegroundApp,
                    ClipboardSettings.shared.ignoredBundleIDs.contains(previous) {
                     self.excludedChangeCount = count
                 }
+                self.activationChangeCount = count
                 self.lastForegroundApp = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
             }
         }
@@ -59,8 +62,8 @@ final class ClipboardMonitor {
 
     /// Lets the fast-append service suppress one capture cycle after it
     /// writes a merged result back to the pasteboard.
-    func suppressNextChange() {
-        lastChangeCount = NSPasteboard.general.changeCount
+    func suppressNextChange(changeCount: Int? = nil) {
+        lastChangeCount = changeCount ?? NSPasteboard.general.changeCount
     }
 
     /// Immediately checks the pasteboard (used by FastAppendService so a

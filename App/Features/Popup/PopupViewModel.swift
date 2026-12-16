@@ -39,6 +39,7 @@ final class PopupViewModel: ObservableObject {
     @Published private(set) var isLoadingClips = false
     @Published private(set) var clipLoadFailed = false
     private(set) var hasMoreClips = false
+    private var clipCursor: ClipboardRepository.HistoryCursor?
 
     @Published private(set) var results: [PopupResult] = []
     /// Pre-split sections so the list view doesn't re-filter `results` on every render.
@@ -168,6 +169,7 @@ final class PopupViewModel: ObservableObject {
     private func refreshResults(keepingClipCount count: Int) {
         cancelClipPage()
         clipLoadFailed = false
+        clipCursor = nil
         let previousSelection = selectedId
         let snippetRows: [PopupResult]
         if query.isEmpty {
@@ -227,8 +229,14 @@ final class PopupViewModel: ObservableObject {
         let query = self.query
         let selection = selectedId
         let cache = clipboardCache
-        let after: Int64?
-        if case .clip(let last)? = clipResults.last { after = last.id } else { after = nil }
+        let after: ClipboardRepository.HistoryCursor?
+        if let clipCursor {
+            after = clipCursor
+        } else if case .clip(let last)? = clipResults.last {
+            after = cache.popupCursor(for: last)
+        } else {
+            after = nil
+        }
         isLoadingClips = true
         clipLoadFailed = false
         clipPageTask = Task { [weak self] in
@@ -239,10 +247,14 @@ final class PopupViewModel: ObservableObject {
                 guard let self else { return }
                 self.clipPageTask = nil
                 self.hasMoreClips = page.hasMore
+                self.clipCursor = page.nextCursor
+                let visibleIDs = Set(self.clipResults.map(\.id))
+                let additions = page.items.map(PopupResult.clip).filter { !visibleIDs.contains($0.id) }
                 self.applyResults(snippets: self.snippetResults,
-                                  clips: self.clipResults + page.items.map(PopupResult.clip),
+                                  clips: self.clipResults + additions,
                                   preferredSelection: self.selectedId == selection ? preferredSelection : nil)
                 self.isLoadingClips = false
+                if additions.isEmpty, page.hasMore { self.loadMoreClips() }
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.clipPageTask = nil

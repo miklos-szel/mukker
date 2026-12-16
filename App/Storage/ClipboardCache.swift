@@ -42,6 +42,7 @@ final class ClipboardCache: ObservableObject {
     }
 
     private let repo: ClipboardRepository
+    private var loadedCursors: [Int64: (date: Date, cursor: ClipboardRepository.HistoryCursor)] = [:]
 
     init(repository: ClipboardRepository = ClipboardRepository()) {
         self.repo = repository
@@ -51,14 +52,27 @@ final class ClipboardCache: ObservableObject {
         do {
             let recent = try repo.recentForPopup(limit: maxResident + 1, inlineBytes: textInlineThreshold)
             mayHaveOlderItems = recent.count > maxResident
-            items = Array(recent.prefix(maxResident))
+            let resident = recent.prefix(maxResident)
+            loadedCursors = Dictionary(uniqueKeysWithValues: resident.map { row in
+                (row.cursor.id, (row.item.lastUsedAt ?? row.item.createdAt, row.cursor))
+            })
+            items = resident.map(\.item)
         } catch {
             Log.clipboard.error("ClipboardCache loadAll failed: \(error.localizedDescription)")
         }
     }
 
-    func popupPage(query: String, after id: Int64?, limit: Int) async throws -> ClipboardRepository.HistoryPage {
-        try await repo.popupPage(query: query, after: id, limit: limit, inlineBytes: textInlineThreshold)
+    func popupCursor(for item: ClipItem) -> ClipboardRepository.HistoryCursor? {
+        guard let id = item.id else { return nil }
+        let loaded = loadedCursors[id]
+        let date = item.lastUsedAt ?? item.createdAt
+        let storedCursor = loaded?.date == date ? loaded?.cursor : nil
+        return ClipboardRepository.HistoryCursor(item: item, storedCursor: storedCursor)
+    }
+
+    func popupPage(query: String, after: ClipboardRepository.HistoryCursor?,
+                   limit: Int) async throws -> ClipboardRepository.HistoryPage {
+        try await repo.popupPage(query: query, after: after, limit: limit, inlineBytes: textInlineThreshold)
     }
 
     /// Insert a newly captured item at the front. Pinned items stay above unpinned by sort.

@@ -9,6 +9,7 @@ struct HistorySubpane: View {
     @State private var clearError: String?
     @State private var clearing = false
     @State private var usage: String?
+    @State private var usageRequest = UUID()
 
     static let maxItemsRange = 50...10_000
 
@@ -96,9 +97,12 @@ struct HistorySubpane: View {
     }
 
     private func refreshUsage() {
+        let request = UUID()
+        usageRequest = request
         DispatchQueue.global(qos: .utility).async {
             let info = try? ClipboardRepository().usage()
             ClipboardWriter.publish {
+                guard usageRequest == request else { return }
                 if let info {
                     let size = ByteCountFormatter.string(fromByteCount: info.bytes, countStyle: .file)
                     usage = "\(info.count.formatted()) \(info.count == 1 ? "item" : "items") · \(size)"
@@ -121,6 +125,7 @@ struct HistorySubpane: View {
                 }
                 ClipboardWriter.publish {
                     ClipboardCache.shared.loadAll()
+                    refreshUsage()
                     clearing = false
                 }
             } catch {

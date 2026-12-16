@@ -83,17 +83,18 @@ final class ClipboardRetentionService {
         }
         ClipboardWriter.queue.async { [repository] in
             var didDelete = false
-            func collect(_ items: [ClipItem]) {
-                if !items.isEmpty { didDelete = true }
-                policy.archive(items)
+            for (kind, cutoff) in cutoffs {
+                do {
+                    let removed = try repository.purgeOlderThan(kind: kind, cutoff: cutoff, archive: policy.archive)
+                    if !removed.isEmpty { didDelete = true }
+                } catch {
+                    Log.clipboard.error("Retention failed for \(kind.rawValue): \(error.localizedDescription)")
+                }
             }
             do {
-                for (kind, cutoff) in cutoffs {
-                    collect(try repository.purgeOlderThan(kind: kind, cutoff: cutoff))
-                }
-                collect(try repository.trim(to: policy.limit))
+                if try !policy.trim(repository).isEmpty { didDelete = true }
             } catch {
-                Log.clipboard.error("Retention sweep failed: \(error.localizedDescription)")
+                Log.clipboard.error("History trim failed: \(error.localizedDescription)")
             }
             if didDelete {
                 ClipboardWriter.publish { ClipboardCache.shared.loadAll() }

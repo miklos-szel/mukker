@@ -237,13 +237,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return actions
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard menuBar != nil else { return .terminateNow }
+        ClipboardMonitor.shared.stop()
+        ClipboardWriter.drain { NSApp.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
     /// Release the power assertion promptly on a clean quit. (It is also
     /// self-expiring, so an unclean exit drains within the assertion timeout.)
     func applicationWillTerminate(_ notification: Notification) {
         guard menuBar != nil else { return }
         ClipboardMonitor.shared.stop()
-        // Finish queued writes and archive exports before the process exits.
-        ClipboardWriter.queue.sync {}
         KeepAwakeService.shared.deactivate()
         // Totals are otherwise only written once a minute.
         BandwidthService.shared.flush()

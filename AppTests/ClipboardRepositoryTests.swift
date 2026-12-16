@@ -30,6 +30,58 @@ final class ClipboardRepositoryTests: XCTestCase {
         XCTAssertEqual(try repo.recent().map(\.contentHash), ["b"])
     }
 
+    func testAutomaticDeletionRollsBackOnArchiveFailureOrSupersededLimit() throws {
+        let repo = try makeRepo()
+        let now = Date()
+        _ = try repo.insertIfNew(textItem("older", createdAt: now.addingTimeInterval(-60), hash: "old"))
+        _ = try repo.insertIfNew(textItem("newer", createdAt: now, hash: "new"))
+        func fail(_ victims: [ClipItem]) throws {
+            XCTAssertEqual(victims.map(\.contentHash), ["old"])
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        XCTAssertThrowsError(try repo.trim(to: 1, archive: fail))
+        XCTAssertThrowsError(try repo.purgeOlderThan(kind: .text, cutoff: now.addingTimeInterval(-10), archive: fail))
+        var current = true
+        let trimmed = try repo.trim(to: 1, archive: { _ in current = false }, stillCurrent: { current })
+        XCTAssertTrue(trimmed.isEmpty)
+        XCTAssertEqual(try repo.recent().map(\.contentHash), ["new", "old"])
+    }
+
+    @MainActor
+    func testQueuedPolicyUsesLatestLimitAndSkipsDisabledArchive() throws {
+        let repo = try makeRepo()
+        let suite = "AppTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ClipboardSettings(defaults: defaults)
+        settings.maxHistoryItems = 1
+        let policy = ClipboardWriter.Policy(settings)
+        let now = Date()
+        _ = try repo.insertIfNew(textItem("older", createdAt: now.addingTimeInterval(-60), hash: "old"))
+        _ = try repo.insertIfNew(textItem("newer", createdAt: now, hash: "new"))
+        settings.maxHistoryItems = 2
+        XCTAssertTrue(try policy.trim(repo).isEmpty)
+        settings.maxHistoryItems = 1
+        settings.foreverHistoryDirectory = "/dev/null/archive"
+        settings.foreverHistoryEnabled = true
+        XCTAssertThrowsError(try policy.trim(repo))
+        settings.foreverHistoryEnabled = false
+        XCTAssertEqual(try policy.trim(repo).map(\.contentHash), ["old"])
+    }
+
+    func testMergeRejectsStalePairAndKeepsFragment() throws {
+        let repo = try makeRepo()
+        let now = Date()
+        let target = try XCTUnwrap(repo.insertIfNew(textItem("a", createdAt: now.addingTimeInterval(-1), hash: "a")))
+        let fragment = try XCTUnwrap(repo.insertIfNew(textItem("b", createdAt: now, hash: "b")))
+        let id = try XCTUnwrap(target.id)
+        try repo.updateTextContent(id: id, newContent: "edited", newHash: "edit")
+        XCTAssertNil(try repo.mergeText(target: target, fragment: fragment, merged: "ab", hash: "ab"))
+        try repo.delete(id: id)
+        XCTAssertNil(try repo.mergeText(target: target, fragment: fragment, merged: "ab", hash: "ab"))
+        XCTAssertEqual(try repo.recent().map(\.contentHash), ["b"])
+    }
+
     func testSourceMarkerCanOnlyAddExclusions() {
         let ignored: Set<String> = ["secret"]
         XCTAssertTrue(ClipboardMonitor.excludedSource(foreground: "secret", declared: "editor", ignored: ignored))

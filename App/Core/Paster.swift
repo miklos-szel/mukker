@@ -33,22 +33,65 @@ final class Paster {
         }
     }
 
+    struct ClipboardWrite {
+        private static let markerType = NSPasteboard.PasteboardType("com.mukker.paste-operation")
+
+        let changeCount: Int
+        enum Identity {
+            case marker(String)
+            case files([URL])
+        }
+        let identity: Identity
+
+        static func write(_ objects: [NSPasteboardWriting], to pasteboard: NSPasteboard) -> ClipboardWrite? {
+            guard !objects.isEmpty else { return nil }
+            let identity: Identity
+            if let item = objects.first as? NSPasteboardItem {
+                let marker = UUID().uuidString
+                guard !item.types.isEmpty, item.setString(marker, forType: markerType) else { return nil }
+                identity = .marker(marker)
+            } else {
+                // AppKit supplies file access metadata only for native URL writers.
+                guard let urls = objects as? [URL] else { return nil }
+                identity = .files(urls)
+            }
+            pasteboard.clearContents()
+            guard pasteboard.writeObjects(objects) else { return nil }
+            return ClipboardWrite(changeCount: pasteboard.changeCount, identity: identity)
+        }
+
+        func isCurrent(on pasteboard: NSPasteboard) -> Bool {
+            guard pasteboard.changeCount == changeCount else { return false }
+            switch identity {
+            case .marker(let marker):
+                guard pasteboard.string(forType: Self.markerType) == marker else { return false }
+            case .files(let urls):
+                let actual = pasteboard.readObjects(forClasses: [NSURL.self],
+                                                    options: [.urlReadingFileURLsOnly: true]) as? [URL]
+                guard actual == urls else { return false }
+            }
+            return pasteboard.changeCount == changeCount
+        }
+    }
+
     @MainActor private var noticePanel: NSPanel?
 
     /// Copy an existing history item or paste it into the target captured at popup open.
     @MainActor
     func paste(_ item: ClipItem, autoPaste: Bool = true, plainText: Bool = false) {
         let target = ActiveAppTracker.shared.pasteTarget
-        guard let changeCount = writeToPasteboard(item, plainText: plainText) else {
+        guard let write = writeToPasteboard(item, plainText: plainText) else {
             showNotice(.copyFailed)
             return
         }
         // The item already exists in history. Suppress this specific write.
-        if NSPasteboard.general.changeCount == changeCount {
-            ClipboardMonitor.shared.suppressNextChange()
+        guard write.isCurrent(on: .general) else {
+            showNotice(.clipboardChanged)
+            return
         }
+        ClipboardMonitor.shared.suppressNextChange(changeCount: write.changeCount)
         moveToTopIfNeeded(item)
-        deliver(changeCount: changeCount, target: target, autoPaste: autoPaste, reactivate: true) {
+        deliver(write, target: target, autoPaste: autoPaste, reactivate: true) {
             self.showNotice($0)
         }
     }
@@ -90,16 +133,19 @@ final class Paster {
                            reactivate: Bool, completion: @escaping (Result) -> Void) {
         let item = NSPasteboardItem()
         item.setString(text, forType: .string)
-        guard let changeCount = write([item]) else {
+        guard let write = ClipboardWrite.write([item], to: .general) else {
             completion(.copyFailed)
             return
         }
-        deliver(changeCount: changeCount, target: target, autoPaste: autoPaste,
-                reactivate: reactivate, completion: completion)
+        guard write.isCurrent(on: .general) else {
+            completion(.clipboardChanged)
+            return
+        }
+        deliver(write, target: target, autoPaste: autoPaste, reactivate: reactivate, completion: completion)
     }
 
     @MainActor
-    private func deliver(changeCount: Int, target: ActiveAppTracker.PasteTarget?, autoPaste: Bool,
+    private func deliver(_ write: ClipboardWrite, target: ActiveAppTracker.PasteTarget?, autoPaste: Bool,
                          reactivate: Bool, completion: @escaping (Result) -> Void) {
         guard autoPaste else { completion(.copied); return }
         guard PermissionsService.shared.hasAccessibilityPermission else { completion(.pasteFailed); return }
@@ -107,11 +153,11 @@ final class Paster {
         if reactivate { target.reactivateIfSafe() }
         // Let the popup relinquish keyboard focus before checking the destination.
         DispatchQueue.main.asyncAfter(deadline: .now() + (reactivate ? 0.08 : 0.04)) {
-            self.sendCommandV(to: target, changeCount: changeCount, completion: completion)
+            self.sendCommandV(to: target, write: write, completion: completion)
         }
     }
 
-    private func writeToPasteboard(_ item: ClipItem, plainText: Bool) -> Int? {
+    private func writeToPasteboard(_ item: ClipItem, plainText: Bool) -> ClipboardWrite? {
         let object = NSPasteboardItem()
         switch item.kind {
         case .text:
@@ -131,21 +177,13 @@ final class Paster {
             let urls = (item.textContent ?? "").split(separator: "\n").map {
                 URL(fileURLWithPath: String($0)) as NSURL
             }
-            guard !urls.isEmpty else { return nil }
-            return write(urls)
+            return ClipboardWrite.write(urls, to: .general)
         }
-        return write([object])
-    }
-
-    private func write(_ objects: [NSPasteboardWriting]) -> Int? {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        guard pasteboard.writeObjects(objects) else { return nil }
-        return pasteboard.changeCount
+        return ClipboardWrite.write([object], to: .general)
     }
 
     @MainActor
-    private func sendCommandV(to target: ActiveAppTracker.PasteTarget, changeCount: Int,
+    private func sendCommandV(to target: ActiveAppTracker.PasteTarget, write: ClipboardWrite,
                               completion: (Result) -> Void) {
         let src = CGEventSource(stateID: .combinedSessionState)
         let vKeyCode = CGKeyCode(kVK_ANSI_V)
@@ -159,7 +197,11 @@ final class Paster {
         vUp.flags = .maskCommand
 
         let pid = target.focusedPID
-        if let result = Result.validate(expectedChangeCount: changeCount,
+        guard write.isCurrent(on: .general) else {
+            completion(.clipboardChanged)
+            return
+        }
+        if let result = Result.validate(expectedChangeCount: write.changeCount,
                                         actualChangeCount: NSPasteboard.general.changeCount,
                                         focusMatches: pid != nil) {
             completion(result)

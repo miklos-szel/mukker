@@ -11,22 +11,36 @@ enum ClipboardWriter {
         }
     }
 
-    /// A snapshot taken on the main actor when the clipboard was read.
+    private static let formatting = DispatchGroup()
+
+    /// The queue barrier accounts for captures that have not scheduled their
+    /// main-thread HTML import yet. Those imports may enqueue another write.
+    static func drain(completion: @escaping @MainActor @Sendable () -> Void) {
+        queue.async {
+            formatting.notify(queue: queue) { publish(completion) }
+        }
+    }
+
     struct Policy: Sendable {
         let moveToTop: Bool
-        let limit: Int
-        let archiveDirectory: String?
+        private let retention: ClipboardSettings.RetentionPolicy
 
         @MainActor
         init(_ settings: ClipboardSettings) {
             moveToTop = settings.moveToTopOnUse
-            limit = max(1, settings.maxHistoryItems)
-            archiveDirectory = settings.foreverHistoryEnabled ? settings.foreverHistoryDirectory : nil
+            retention = settings.retentionPolicy
         }
 
-        func archive(_ items: [ClipItem]) {
-            guard let archiveDirectory, !items.isEmpty else { return }
-            ForeverHistoryArchive.archive(items, enabled: true, directory: archiveDirectory)
+        func archive(_ items: [ClipItem]) throws {
+            guard retention.archiveEnabled, !items.isEmpty else { return }
+            let directory = retention.directory
+            for item in items { try ForeverHistoryArchive.write(item, directory: directory) }
+        }
+
+        func trim(_ repository: ClipboardRepository) throws -> [ClipItem] {
+            let limit = max(1, retention.limit)
+            return try repository.trim(to: limit, archive: archive,
+                                       stillCurrent: { max(1, retention.limit) == limit })
         }
     }
 
@@ -42,7 +56,8 @@ enum ClipboardWriter {
                 if policy.moveToTop { try repository.bumpLastUsed(id: id, at: item.createdAt) }
                 if existing.kind == .text, item.kind == .text,
                    existing.richTextPath == nil, let payload {
-                    try attach(payload, to: existing, repository: repository)
+                    do { try attach(payload, to: existing, repository: repository) }
+                    catch { Log.clipboard.error("Optional formatting failed: \(error.localizedDescription)") }
                 } else if !policy.moveToTop { return }
                 guard let refreshed = try repository.fetchOne(id: id) else { return }
                 publish {
@@ -65,12 +80,15 @@ enum ClipboardWriter {
             }
             let saved = inserted
             publish { ClipboardCache.shared.upsert(saved) }
-            let trimmed = try repository.trim(to: policy.limit)
-            if !trimmed.isEmpty {
-                let ids = Set(trimmed.compactMap(\.id))
-                publish { ClipboardCache.shared.remove(ids: ids) }
-                policy.archive(trimmed)
-                if ids.contains(id) { return }
+            do {
+                let trimmed = try policy.trim(repository)
+                if !trimmed.isEmpty {
+                    let ids = Set(trimmed.compactMap(\.id))
+                    publish { ClipboardCache.shared.remove(ids: ids) }
+                    if ids.contains(id) { return }
+                }
+            } catch {
+                Log.clipboard.error("History trim failed: \(error.localizedDescription)")
             }
             if let html, saved.kind == .text, saved.richTextPath == nil {
                 scheduleFormatting(html, item: saved, repository: repository)
@@ -87,15 +105,17 @@ enum ClipboardWriter {
     private static func scheduleFormatting(_ html: Data, item: ClipItem, repository: ClipboardRepository) {
         guard let id = item.id, html.count <= maximumHTMLBytes else { return }
         let clean = HTMLSanitizer.sanitize(html)
-        DispatchQueue.main.async {
+        formatting.enter()
+        publish {
             guard let attr = try? NSAttributedString(
                 data: clean, options: [.documentType: NSAttributedString.DocumentType.html,
                                       .characterEncoding: String.Encoding.utf8.rawValue, .timeout: 2.0],
                 documentAttributes: nil),
                   let data = try? attr.data(from: NSRange(location: 0, length: attr.length),
                                            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
-            else { return }
+            else { formatting.leave(); return }
             queue.async {
+                defer { formatting.leave() }
                 do {
                     // Clear, fast append or a native RTF re-copy may have won meanwhile.
                     guard var current = try repository.fetchOne(id: id),
