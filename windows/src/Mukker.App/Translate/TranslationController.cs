@@ -254,9 +254,11 @@ internal sealed class TranslationController
             var outcome = await SelectionReader.PollAsync(source, _host.Settings.Current.Clipboard);
             busy = false;
             if (gen != _generation) return;
-            if (elapsed.Elapsed >= SelectionWakeTimeout)
+            if (outcome is SelectionReader.Outcome.Waking)
+            {
+                if (elapsed.Elapsed < SelectionWakeTimeout) return;
                 outcome = new SelectionReader.Outcome.Unavailable("Reading the selection timed out.");
-            if (outcome is SelectionReader.Outcome.Waking) return;
+            }
             timer.Stop();
             _selectionPoll = null;
             HandleSelection(outcome, language);
@@ -376,7 +378,15 @@ internal sealed class TranslationController
         bool copySelection, bool acknowledge = false)
     {
         var settings = _host.Settings.Current.Translation;
-        var executable = new CliLocator().Resolve(backend, settings.PathFor(backend));
+        ResolvedExecutable? executable;
+        try { executable = new CliLocator().Resolve(backend, settings.PathFor(backend)); }
+        catch (Exception)
+        {
+            SetState(new PanelState.Failed(language, text,
+                $"Couldn’t locate the {backend.ExecutableName()} executable. Check its path in Settings."),
+                backend: backend);
+            return;
+        }
         if (executable == null)
         {
             SetState(new PanelState.Failed(language, text, TranslationErrors.NotFound(backend)), backend: backend);

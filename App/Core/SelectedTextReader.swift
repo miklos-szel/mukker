@@ -162,6 +162,7 @@ final class SelectedTextReader {
         let direct = lookup.string(element, kAXSelectedTextAttribute)
         if let direct, !Self.isBlank(direct) { return direct }
         if lookup.timedOut { return nil }
+        var blank = direct
 
         if let range = lookup.value(element, kAXSelectedTextRangeAttribute),
            CFGetTypeID(range) == AXValueGetTypeID() {
@@ -169,7 +170,9 @@ final class SelectedTextReader {
             if AXValueGetValue(range as! AXValue, .cfRange, &cfRange) {
                 if cfRange.length == 0 { return "" }
                 if cfRange.length > 0 {
-                    return lookup.parameterizedString(element, kAXStringForRangeParameterizedAttribute, range)
+                    let text = lookup.parameterizedString(element, kAXStringForRangeParameterizedAttribute, range)
+                    if let text, !Self.isBlank(text) { return text }
+                    blank = text
                 }
             }
         }
@@ -182,12 +185,13 @@ final class SelectedTextReader {
             guard AXUIElementGetPid(node, &owner) == .success, owner == pid else { return nil }
             if let markers = lookup.value(node, "AXSelectedTextMarkerRange"),
                let text = lookup.parameterizedString(node, "AXStringForTextMarkerRange", markers) {
-                return text
+                if !Self.isBlank(text) { return text }
+                blank = text
             }
             if lookup.string(node, kAXRoleAttribute) == "AXWebArea" { break }
             current = lookup.element(node, kAXParentAttribute)
         }
-        return direct
+        return blank
     }
 
     nonisolated static func isBlank(_ text: String) -> Bool {

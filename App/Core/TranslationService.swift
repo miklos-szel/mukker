@@ -180,10 +180,10 @@ final class TranslationService: ObservableObject {
                     return
                 }
                 var outcome = SelectedTextReader.shared.readFocused(inApp: pid)
-                if ProcessInfo.processInfo.systemUptime >= deadline {
+                if case .waking = outcome {
+                    guard ProcessInfo.processInfo.systemUptime >= deadline else { return }
                     outcome = .unavailable("Reading the selection timed out.")
                 }
-                if case .waking = outcome { return }
                 timer.invalidate()
                 self.selectionPoll = nil
                 self.translate(outcome, to: language, onSelectionRead: onSelectionRead)

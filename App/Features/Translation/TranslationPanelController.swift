@@ -175,7 +175,10 @@ final class TranslationPanelController {
         previousApp = source?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : source
         let read = SelectedTextReader.shared.read()
         if case .waking = read { present(activate: false) }
-        service.translate(read, to: language) { [weak self] in self?.present() }
+        service.translate(read, to: language) { [weak self] in
+            let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            self?.present(activate: foreground != nil && foreground == source?.processIdentifier)
+        }
     }
 
     /// Esc: closes, unless the source field holds untranslated edits — those
@@ -214,10 +217,13 @@ final class TranslationPanelController {
         // Same order as the popup: put the panel up and key first, then ask to
         // activate. The panel is non-activating, so it takes key focus on its
         // own and nothing here depends on the activation being granted.
+        let sourcePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate()
         DispatchQueue.main.async { [weak panel] in
-            guard let panel, panel.isVisible, !panel.isKeyWindow else { return }
+            let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            guard let panel, panel.isVisible, !panel.isKeyWindow,
+                  foreground == ProcessInfo.processInfo.processIdentifier || foreground == sourcePID else { return }
             panel.makeKeyAndOrderFront(nil)
         }
     }
