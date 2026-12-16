@@ -202,6 +202,18 @@ public sealed class TranslationSettings
     public TranslationLanguage TargetForText(string text) => TargetFor(LanguageDetector.Detect(text));
 
     public TranslationBackend Backend { get; set; } = TranslationBackend.Codex;
+    public bool OpenAiTranslationAcknowledged { get; set; }
+    public bool AnthropicTranslationAcknowledged { get; set; }
+
+    public bool HasAcknowledgedProvider(TranslationBackend backend) => backend == TranslationBackend.Codex
+        ? OpenAiTranslationAcknowledged : AnthropicTranslationAcknowledged;
+
+    public void AcknowledgeProvider(TranslationBackend backend)
+    {
+        if (backend == TranslationBackend.Codex) OpenAiTranslationAcknowledged = true;
+        else AnthropicTranslationAcknowledged = true;
+    }
+
     public string CodexPath { get; set; } = "";
     public string CodexModel { get; set; } = "";
     public string ClaudePath { get; set; } = "";

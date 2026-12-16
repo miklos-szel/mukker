@@ -60,6 +60,30 @@ final class ClipboardCacheTests: XCTestCase {
         XCTAssertEqual(cache.fullText(for: cached), big, "Full text should be fetchable from the repo")
     }
 
+    func testHistoryProjectionUsesUTF8ByteThreshold() throws {
+        let (cache, repo) = try makeCache()
+        let atLimit = String(repeating: "é", count: cache.textInlineThreshold / 2)
+        let underLimit = String(atLimit.dropLast()) + "a"
+        let at = try XCTUnwrap(try repo.insertIfNew(textItem(atLimit, hash: "at")))
+        let under = try XCTUnwrap(try repo.insertIfNew(textItem(underLimit, hash: "under")))
+        cache.loadAll()
+        XCTAssertNil(cache.items.first { $0.id == at.id }?.textContent)
+        XCTAssertEqual(cache.items.first { $0.id == under.id }?.textContent, underLimit)
+    }
+
+    func testProjectedCacheLoadPerformance() throws {
+        let (cache, repo) = try makeCache()
+        let text = String(repeating: "large clip ", count: 6_000)
+        for index in 0..<cache.maxResident {
+            _ = try repo.insertIfNew(textItem(text, hash: "large-\(index)"))
+        }
+        measure {
+            cache.loadAll()
+        }
+        XCTAssertEqual(cache.items.count, cache.maxResident)
+        XCTAssertTrue(cache.items.allSatisfy { $0.textContent == nil })
+    }
+
     func testInsertNewIsNewestFirst() throws {
         let (cache, _) = try makeCache()
         cache.insertNew(textItem("first", hash: "a").withID(1))

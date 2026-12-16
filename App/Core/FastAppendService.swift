@@ -82,8 +82,19 @@ final class FastAppendService {
         // app, not a concealed/password-manager copy.
         guard settings.keepText else { return }
         // Poll immediately so we never race against the 200–300 ms poll timer.
+        let count = NSPasteboard.general.changeCount
         ClipboardMonitor.shared.pollNow()
+        // The worker publishes the second copy before this callback. A new
+        // clipboard generation in the meantime invalidates the append.
+        ClipboardWriter.queue.async { [weak self] in
+            ClipboardWriter.publish { [weak self] in self?.finishAppend(changeCount: count) }
+        }
+    }
+
+    private func finishAppend(changeCount: Int) {
+        let settings = ClipboardSettings.shared
         let pb = NSPasteboard.general
+        guard settings.fastAppendEnabled, settings.keepText, pb.changeCount == changeCount else { return }
         let sourceApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         guard ClipboardMonitor.shared.shouldRecord(pb, sourceApp: sourceApp, settings: settings) else { return }
         guard let current = pb.string(forType: .string), !current.isEmpty else { return }
@@ -107,9 +118,10 @@ final class FastAppendService {
         let target = textItems[1]
         guard let targetId = target.id else { return }
 
-        let previousText = ClipboardCache.shared.fullText(for: target) ?? (target.textContent ?? "")
+        guard let previousText = ClipboardCache.shared.fullText(for: target) else { return }
         let merged = Self.merge(previous: previousText, current: current, separator: settings.appendSeparator)
 
+        if let limit = settings.maxClipSize.characterLimit, merged.count > limit { return }
         guard Self.applyMerge(target: target,
                               fragment: fragment,
                               merged: merged,

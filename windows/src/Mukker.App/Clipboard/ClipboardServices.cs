@@ -3,11 +3,13 @@ using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Mukker.App.Interop;
@@ -41,25 +43,19 @@ internal static class ClipboardReader
     private static readonly uint CfChromiumUrl = Native.RegisterClipboardFormat("Chromium internal source URL");
     private static readonly uint CfCanInclude = Native.RegisterClipboardFormat("CanIncludeInClipboardHistory");
 
-    public static bool TryOpen(IntPtr hwnd)
+    /// One attempt only. The dispatcher schedules retries without blocking input.
+    public static RawClipboard? Read(IntPtr hwnd, uint sequence, ClipboardSettings settings)
     {
-        for (var i = 0; i < 10; i++)
-        {
-            if (Native.OpenClipboard(hwnd)) return true;
-            Thread.Sleep(15);
-        }
-        return false;
-    }
-
-    /// <summary>Reads everything Mukker may need. Returns null if the clipboard could not be opened.</summary>
-    public static RawClipboard? Read(IntPtr hwnd, int? maxTextChars)
-    {
-        var owner = Native.GetClipboardOwner();
-        var source = Native.ProcessNameOfWindow(owner) ?? Native.ProcessNameOfWindow(Native.GetForegroundWindow());
-        if (!TryOpen(hwnd)) return null;
-        var raw = new RawClipboard { SourceProcess = source };
+        if (!Native.OpenClipboard(hwnd)) return null;
         try
         {
+            // Resolve the owner while holding the same clipboard snapshot as
+            // the formats. A later update gets its own capture and policy check.
+            if (Native.GetClipboardSequenceNumber() != sequence) return null;
+            var owner = Native.ProcessNameOfWindow(Native.GetClipboardOwner());
+            var foreground = Native.ProcessNameOfWindow(Native.GetForegroundWindow());
+            var raw = new RawClipboard { SourceProcess = owner ?? foreground };
+            if (foreground != null && CapturePolicy.IsIgnoredApp(foreground, settings)) return raw;
             uint f = 0;
             var name = new StringBuilder(256);
             while ((f = Native.EnumClipboardFormats(f)) != 0)
@@ -74,11 +70,18 @@ internal static class ClipboardReader
             if (Native.IsClipboardFormatAvailable(CfChromiumUrl) && ReadBytes(CfChromiumUrl) is { } url)
                 raw.ChromiumSourceUrl = DecodeMaybeUnicode(url);
 
+            var snapshot = new ClipboardSnapshot
+            {
+                Formats = raw.Formats, SourceProcess = raw.SourceProcess,
+                ChromiumSourceUrl = raw.ChromiumSourceUrl, CanIncludeInHistory = raw.CanIncludeInHistory
+            };
+            if (!CapturePolicy.ShouldRecord(snapshot, settings)) return raw;
             if (Native.IsClipboardFormatAvailable(Native.CF_HDROP))
             {
-                raw.Files = ReadFiles();
+                if (settings.KeepFiles) raw.Files = ReadFiles();
                 return raw; // a file copy stops here: Explorer also offers names/icons that must not land as text/image
             }
+            if (!settings.KeepImages && (Native.IsClipboardFormatAvailable(CfPng) || Native.IsClipboardFormatAvailable(Native.CF_DIB))) return raw;
             if (Native.IsClipboardFormatAvailable(CfPng)) raw.Png = ReadBytes(CfPng);
             else if (Native.IsClipboardFormatAvailable(Native.CF_DIB)) raw.Dib = ReadBytes(Native.CF_DIB);
             if (raw.Png != null || raw.Dib != null)
@@ -86,12 +89,12 @@ internal static class ClipboardReader
                 // Some apps (Office) put text alongside the picture; image wins, like on the Mac.
                 return raw;
             }
-            if (Native.IsClipboardFormatAvailable(Native.CF_UNICODETEXT) && ReadBytes(Native.CF_UNICODETEXT) is { } t)
+            if (settings.KeepText && Native.IsClipboardFormatAvailable(Native.CF_UNICODETEXT) && ReadBytes(Native.CF_UNICODETEXT) is { } t)
             {
                 var text = Encoding.Unicode.GetString(t);
                 var nul = text.IndexOf('\0');
                 raw.Text = nul >= 0 ? text[..nul] : text;
-                if (maxTextChars is int lim && raw.Text.Length > lim) return raw; // too big: no need for rich text
+                if (settings.CharacterLimit is int lim && raw.Text.Length > lim) return raw; // too big: no need for rich text
                 if (Native.IsClipboardFormatAvailable(CfRtf)) raw.Rtf = ReadBytes(CfRtf);
                 else if (Native.IsClipboardFormatAvailable(CfHtml)) raw.Html = ReadBytes(CfHtml);
             }
@@ -205,7 +208,10 @@ internal sealed class ClipboardMonitor
     private readonly RetentionService _retention;
     private readonly AppPaths _paths;
     private readonly Func<ClipboardSettings> _settings;
-    private readonly SemaphoreSlim _queue = new(1, 1);
+    private Task _tail = Task.CompletedTask;
+    private bool _stopped;
+    private uint? _acceptedTextSequence;
+    private int _generation;
     private uint _suppressedSequence;
 
     /// <summary>The last clipboard sequence number fully processed (recorded or skipped).</summary>
@@ -222,7 +228,26 @@ internal sealed class ClipboardMonitor
     }
 
     public void Start() => Native.AddClipboardFormatListener(_window.Handle);
-    public void Stop() => Native.RemoveClipboardFormatListener(_window.Handle);
+    public void Stop()
+    {
+        _stopped = true;
+        Native.RemoveClipboardFormatListener(_window.Handle);
+        // Only worker actions run on the chain, never dispatcher continuations.
+        try { _tail.GetAwaiter().GetResult(); } catch { }
+    }
+
+    public bool CanAppend(uint sequence) => _acceptedTextSequence == sequence && ProcessedSequence == sequence;
+
+    // Enqueued on the dispatcher in event order, even during bursts of copies.
+    public Task Enqueue(Action work) => _tail = _tail.ContinueWith(_ => work(),
+        CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+
+    public Task ClearAsync(string? directory)
+    {
+        _generation++;
+        _acceptedTextSequence = null;
+        return Enqueue(() => _repo.ClearUnpinned(directory));
+    }
 
     /// <summary>Call right after our own clipboard write so it isn't re-captured as a fresh copy.</summary>
     public void SuppressCurrent() => _suppressedSequence = Native.GetClipboardSequenceNumber();
@@ -230,36 +255,34 @@ internal sealed class ClipboardMonitor
     private void OnClipboardUpdated()
     {
         var seq = Native.GetClipboardSequenceNumber();
+        var generation = ++_generation;
+        _acceptedTextSequence = null;
         if (seq == _suppressedSequence) { ProcessedSequence = seq; return; }
-        var settings = _settings();
-        // Read slightly later: some apps announce the change before they finish writing all formats.
-        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Background, () => ReadAndQueue(seq, settings));
+        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Background, () => ReadAndQueue(seq, generation));
     }
 
-    private void ReadAndQueue(uint seq, ClipboardSettings settings)
+    private async void ReadAndQueue(uint seq, int generation)
     {
-        var raw = ClipboardReader.Read(_window.Handle, settings.CharacterLimit);
-        if (raw == null) { ProcessedSequence = seq; return; }
-        var snap = new ClipboardSnapshot
+        try
         {
-            Formats = raw.Formats,
-            SourceProcess = raw.SourceProcess,
-            ChromiumSourceUrl = raw.ChromiumSourceUrl,
-            CanIncludeInHistory = raw.CanIncludeInHistory,
-        };
-        if (!CapturePolicy.ShouldRecord(snap, settings)) { ProcessedSequence = seq; return; }
-        var createdAt = DateTime.Now;
-        _ = Task.Run(async () =>
-        {
-            await _queue.WaitAsync();
-            try { Persist(raw, settings, createdAt); }
-            catch (Exception e) { Debug.WriteLine($"clipboard persist failed: {e}"); }
-            finally
+            var settings = _settings();
+            for (var attempt = 0; attempt < 10; attempt++)
             {
-                ProcessedSequence = seq;
-                _queue.Release();
+                if (_stopped || generation != _generation || seq == _suppressedSequence ||
+                    seq != Native.GetClipboardSequenceNumber()) return;
+                var raw = ClipboardReader.Read(_window.Handle, seq, settings);
+                if (raw == null) { await Task.Delay(15); continue; }
+                if (raw.Text == null && raw.Files == null && raw.Png == null && raw.Dib == null) return;
+                var createdAt = DateTime.Now;
+                await Enqueue(() => Persist(raw, settings, createdAt));
+                if (generation == _generation && raw.Text is { } text && settings.KeepText &&
+                    !ClipText.IsBlank(text) && (settings.CharacterLimit == null || text.Length <= settings.CharacterLimit))
+                    _acceptedTextSequence = seq;
+                return;
             }
-        });
+        }
+        catch (Exception e) { Debug.WriteLine($"clipboard capture failed: {e.GetType().Name}"); }
+        finally { if (generation == _generation) ProcessedSequence = seq; }
     }
 
     private void Persist(RawClipboard raw, ClipboardSettings s, DateTime createdAt)
@@ -430,23 +453,109 @@ internal sealed class Paster
         return data;
     }
 
-    /// <summary>Writes a history item and pastes it into <paramref name="target"/>. Not re-captured.</summary>
-    public void Paste(ClipItem item, IntPtr target, bool plainText = false, bool pasteIntoTarget = true)
+    /// <summary>The window and UI Automation element focused when the operation began.</summary>
+    internal readonly record struct Target(IntPtr Window, int ProcessId, uint ThreadId, IntPtr Focus, int[] RuntimeId)
     {
-        if (!SetClipboard(BuildData(item, plainText))) return;
-        _monitor.SuppressCurrent();
-        var s = _settings();
-        if (s.MoveToTopOnUse) _repo.Touch(item.Id, DateTime.Now);
-        if (pasteIntoTarget && s.AutoPasteEnabled) SendPasteTo(target);
+        private static readonly TimeSpan FocusBudget = TimeSpan.FromMilliseconds(75);
+
+        public static async Task<Target?> CaptureAsync()
+        {
+            var window = Native.GetForegroundWindow();
+            var thread = Native.GetWindowThreadProcessId(window, out var process);
+            var focus = FocusedControl(thread);
+            if (thread == 0 || process == 0 || focus == IntPtr.Zero) return null;
+            var runtimeId = await ReadFocusedId((int)process).ConfigureAwait(false);
+            if (runtimeId is not { Length: > 0 }) return null;
+            var target = new Target(window, (int)process, thread, focus, runtimeId);
+            return target.IsNativeFocused ? target : null;
+        }
+
+        public bool IsValid => Native.GetWindowThreadProcessId(Window, out var pid) == ThreadId && pid == (uint)ProcessId;
+
+        public bool IsNativeFocused => IsValid && Native.GetForegroundWindow() == Window
+            && FocusedControl(ThreadId) == Focus && Native.GetForegroundWindow() == Window;
+
+        public async Task<bool> IsElementFocusedAsync()
+        {
+            if (!IsNativeFocused) return false;
+            var current = await ReadFocusedId(ProcessId);
+            return current != null && current.SequenceEqual(RuntimeId);
+        }
+
+        private static async Task<int[]?> ReadFocusedId(int processId)
+        {
+            var probe = Task.Run(() =>
+            {
+                try
+                {
+                    var element = AutomationElement.FocusedElement;
+                    return element?.Current.ProcessId == processId ? element.GetRuntimeId() : null;
+                }
+                catch { return null; }
+            });
+            return await Task.WhenAny(probe, Task.Delay(FocusBudget)).ConfigureAwait(false) == probe
+                ? await probe.ConfigureAwait(false) : null;
+        }
     }
 
-    /// <summary>Writes snippet text and pastes it. Deliberately lands in history (like the Mac).</summary>
-    public void PasteText(string text, IntPtr target, bool pasteIntoTarget = true)
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo
     {
+        public uint Size, Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public Native.RECT CaretRect;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
+
+    private static IntPtr FocusedControl(uint thread)
+    {
+        if (thread == 0) return IntPtr.Zero;
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
+        return GetGUIThreadInfo(thread, ref info) ? info.Focus : IntPtr.Zero;
+    }
+
+    /// <summary>Copies a history item and optionally pastes it into the popup’s captured destination.</summary>
+    public void Paste(ClipItem item, Target? target, IntPtr popup = default, bool plainText = false, bool pasteIntoTarget = true)
+    {
+        DataObject data;
+        try { data = BuildData(item, plainText); }
+        catch (IOException) { ShowNotice(PasteResult.CopyFailed); return; }
+        catch (UnauthorizedAccessException) { ShowNotice(PasteResult.CopyFailed); return; }
+        catch (NotSupportedException) { ShowNotice(PasteResult.CopyFailed); return; }
+        catch (FormatException) { ShowNotice(PasteResult.CopyFailed); return; }
+        if (data.GetFormats().Length == 0 || !SetClipboard(data))
+        {
+            ShowNotice(PasteResult.CopyFailed);
+            return;
+        }
+        var sequence = Native.GetClipboardSequenceNumber();
+        if (sequence == Native.GetClipboardSequenceNumber()) _monitor.SuppressCurrent();
+        var settings = _settings();
+        if (settings.MoveToTopOnUse)
+        {
+            var usedAt = DateTime.Now;
+            _ = _monitor.Enqueue(() => _repo.Touch(item.Id, usedAt));
+        }
+        Deliver(target, popup, sequence, pasteIntoTarget && settings.AutoPasteEnabled, ShowNotice);
+    }
+
+    /// <summary>Copies a snippet or dictated text so it also lands in history.</summary>
+    public void PasteText(string text, Target? target, IntPtr popup = default, bool pasteIntoTarget = true,
+        Action<PasteResult>? completion = null)
+    {
+        completion ??= ShowNotice;
         var data = new DataObject();
         data.SetText(text, TextDataFormat.UnicodeText);
-        if (!SetClipboard(data)) return;
-        if (pasteIntoTarget && _settings().AutoPasteEnabled) SendPasteTo(target);
+        if (!SetClipboard(data))
+        {
+            completion(PasteResult.CopyFailed);
+            return;
+        }
+        Deliver(target, popup, Native.GetClipboardSequenceNumber(), pasteIntoTarget && _settings().AutoPasteEnabled,
+            completion);
     }
 
     public static void CopyText(string text)
@@ -456,15 +565,63 @@ internal sealed class Paster
         SetClipboard(data);
     }
 
-    private static void SendPasteTo(IntPtr target)
+    private static void Deliver(Target? target, IntPtr popup, uint sequence, bool pasteIntoTarget,
+        Action<PasteResult> completion)
     {
-        if (target == IntPtr.Zero || Native.IsOwnWindow(target)) return;
-        Native.ForceForeground(target);
+        if (!pasteIntoTarget) { completion(PasteResult.Copied); return; }
+        if (target is not { IsValid: true } destination) { completion(PasteResult.FocusChanged); return; }
+
+        // Only a paste explicitly initiated in the popup may restore focus.
+        // Dictation must still have its original target focused.
+        if (popup != IntPtr.Zero && Native.GetForegroundWindow() == popup)
+            Native.ForceForeground(destination.Window);
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+        timer.Tick += async (_, _) =>
+        {
+            timer.Stop();
+            var elementMatches = await destination.IsElementFocusedAsync();
+            var keys = Native.PasteKeys();
+            var focusMatches = elementMatches && destination.IsNativeFocused;
+            var failure = PasteReadiness.Validate(sequence, Native.GetClipboardSequenceNumber(), focusMatches);
+            if (failure is { } result) { completion(result); return; }
+            var sent = Native.SendInput((uint)keys.Length, keys, Marshal.SizeOf<Native.INPUT>());
+            completion(sent == keys.Length ? PasteResult.Sent : PasteResult.PasteFailed);
+        };
+        timer.Start();
+    }
+
+    private Window? _notice;
+
+    private void ShowNotice(PasteResult result)
+    {
+        if (result.Notice() is not { } message) return;
+        _notice?.Close();
+        var cursor = System.Windows.Forms.Cursor.Position;
+        var screen = System.Windows.Forms.Screen.FromPoint(cursor).WorkingArea;
+        var notice = new Window
+        {
+            WindowStyle = WindowStyle.None, ShowActivated = false, ResizeMode = ResizeMode.NoResize,
+            Topmost = true, ShowInTaskbar = false, IsHitTestVisible = false,
+            SizeToContent = SizeToContent.WidthAndHeight,
+            Content = new System.Windows.Controls.TextBlock { Text = message, Margin = new Thickness(14, 8, 14, 8) },
+        };
+        notice.SourceInitialized += (_, _) =>
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(notice).Handle;
+            var style = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);
+            Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE, style | Native.WS_EX_NOACTIVATE | Native.WS_EX_TRANSPARENT);
+            Native.SetWindowPos(hwnd, IntPtr.Zero, screen.Left + 24, screen.Top + 48, 0, 0,
+                Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+        };
+        _notice = notice;
+        notice.Show();
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
         timer.Tick += (_, _) =>
         {
             timer.Stop();
-            Native.SendPaste();
+            if (_notice != notice) return;
+            _notice = null;
+            notice.Close();
         };
         timer.Start();
     }
@@ -529,14 +686,16 @@ internal sealed class FastAppendService : IDisposable
         // Wait (up to 1 s) until the monitor has processed the second copy.
         for (var i = 0; i < 20 && _monitor.ProcessedSequence != Native.GetClipboardSequenceNumber(); i++)
             await Task.Delay(50);
+        var sequence = Native.GetClipboardSequenceNumber();
+        if (!_monitor.CanAppend(sequence)) return;
         string copied;
         try { copied = System.Windows.Clipboard.ContainsText() ? System.Windows.Clipboard.GetText() : ""; }
         catch { return; }
-        if (ClipText.IsBlank(copied)) return;
+        if (ClipText.IsBlank(copied) || sequence != Native.GetClipboardSequenceNumber()) return;
         var s = _settings();
         if (!s.KeepText) return;
         var plan = FastAppend.Plan(_repo.NewestTexts(2), copied, s.SeparatorString);
-        if (plan is not { } p) return;
+        if (plan is not { } p || (s.CharacterLimit is int limit && p.Merged.Length > limit)) return;
         _repo.UpdateText(p.Target.Id, p.Merged, ClipText.Sha256(p.Merged));
         _repo.Touch(p.Target.Id, DateTime.Now);
         if (s.FastAppendBackToClipboard)

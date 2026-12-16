@@ -199,7 +199,7 @@ struct TranslatePane: View {
             + "unless switched off below, copied so it lands in the clipboard history too. Reading it needs the Accessibility permission "
             + "(Settings → Permissions). Chromium-based browsers and Electron apps build their "
             + "accessibility data only when asked, so the first press in such an app can take a "
-            + "second or two; apps that don't expose a selection at all get the clipboard text."
+            + "second or two. If the selection can’t be read, you’ll be asked before using clipboard history."
         let destination = "The text is sent to \(backend.provider) through the "
             + "\(backend.executableName) command-line tool, using the account it is signed in "
             + "with, and counts against that plan. Switching translation off releases the "

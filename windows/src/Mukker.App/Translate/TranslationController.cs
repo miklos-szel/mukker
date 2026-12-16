@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Linq;
 using System.Media;
 using System.Threading;
@@ -9,97 +10,97 @@ using System.Windows.Threading;
 using Mukker.App.Clipboard;
 using Mukker.App.Interop;
 using Mukker.Core.Clipboard;
+using Mukker.Core.Settings;
+using Mukker.Core.Storage;
 using Mukker.Core.Translate;
 
 namespace Mukker.App.Translate;
 
-/// <summary>
-/// Reads the focused app's selection through UI Automation — never by simulating Ctrl+C, which would put
-/// the text on the clipboard (where other clipboard tools see it) and trigger fast append.
-///
-/// <para><b>Chromium-based apps</b> (Chrome, Edge, Brave and every Electron app; their top-level windows are
-/// <c>Chrome_WidgetWin_*</c>) build their accessibility tree only once a UIA client asks for it, so the first
-/// read finds a focused element without a text pattern. The read itself is that request, so <see cref="Read"/>
-/// reports <see cref="Outcome.Waking"/> and the caller polls <see cref="PollAsync"/> while the tree appears
-/// (a second or two). Once built the tree stays, so only the first press in each app process waits.</para>
-/// </summary>
+/// <summary>Reads text through UI Automation, bound to the foreground process at the request.</summary>
 internal static class SelectionReader
 {
-    public sealed record Selection(string Text, string? ProcessName);
+    public readonly record struct Source(IntPtr Window, int ProcessId, bool IsChromium)
+    {
+        public bool IsForeground => Native.GetForegroundWindow() == Window && Native.ProcessIdOf(Window) == ProcessId;
+    }
 
     public abstract record Outcome
     {
-        public sealed record Found(Selection Selection) : Outcome;
-        public sealed record Nothing(string Reason) : Outcome;
-        /// <summary>A Chromium app with no accessibility tree yet; poll <see cref="PollAsync"/> for <paramref name="ProcessId"/>.</summary>
-        public sealed record Waking(int ProcessId, string? ProcessName) : Outcome;
+        public sealed record Found(string Text) : Outcome;
+        public sealed record NothingSelected : Outcome;
+        public sealed record Unavailable(string Reason) : Outcome;
+        public sealed record Waking(Source Source) : Outcome;
     }
 
-    public enum PollResult { Pending, Found, Nothing }
-
     private static readonly TimeSpan Budget = TimeSpan.FromMilliseconds(500);
+    private readonly record struct Probe(bool Answered, int ProcessId, bool SupportsSelection, string? Text);
 
-    /// <summary>What the focused element offers: its process, whether it has a text pattern, and the selected text.</summary>
-    private readonly record struct Probe(bool Answered, int ProcessId, bool HasTextPattern, string? Text);
-
-    private static Probe ProbeFocused()
+    private static Probe ProbeFocused(int sourceProcess)
     {
         try
         {
-            var el = AutomationElement.FocusedElement;
-            if (el == null) return new Probe(true, 0, false, null);
-            var pid = el.Current.ProcessId;
-            if (pid == Environment.ProcessId) return new Probe(true, pid, false, null);
-            if (el.TryGetCurrentPattern(TextPattern.Pattern, out var p) && p is TextPattern tp)
+            var element = AutomationElement.FocusedElement;
+            if (element == null) return new Probe(true, 0, false, null);
+            var pid = element.Current.ProcessId;
+            if (pid != sourceProcess) return new Probe(true, pid, false, null);
+            if (element.Current.IsPassword) return default;
+            if (element.TryGetCurrentPattern(TextPattern.Pattern, out var pattern) && pattern is TextPattern textPattern
+                && textPattern.SupportedTextSelection != SupportedTextSelection.None)
             {
-                var text = string.Concat(tp.GetSelection().Select(r => r.GetText(-1)));
+                var ranges = textPattern.GetSelection();
+                if (ranges == null) return default;
+                var text = string.Concat(ranges.Select(range => range.GetText(-1)));
                 return new Probe(true, pid, true, string.IsNullOrWhiteSpace(text) ? null : text);
             }
             return new Probe(true, pid, false, null);
         }
-        catch { return new Probe(true, 0, false, null); }
+        catch { return default; }
     }
 
-    /// <summary>Runs the probe on a worker with a 0.5 s budget, so a hung app can't freeze us.</summary>
-    private static async Task<Probe> ProbeAsync()
+    public static Outcome Read(IntPtr foreground, ClipboardSettings settings)
     {
-        var task = Task.Run(ProbeFocused);
-        return await Task.WhenAny(task, Task.Delay(Budget)) == task ? task.Result : default;
+        var processId = Native.ProcessIdOf(foreground);
+        if (processId <= 0 || processId == Environment.ProcessId)
+            return new Outcome.Unavailable("The focused app could not be identified.");
+        var processName = Native.ProcessNameOfWindow(foreground);
+        if (processName == null) return new Outcome.Unavailable("The focused app could not be identified.");
+        if (CapturePolicy.IsIgnoredApp(processName, settings))
+            return new Outcome.Unavailable("The focused app is excluded from clipboard capture.");
+
+        var source = new Source(foreground, processId,
+            Native.ClassNameOf(foreground).StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal));
+        var task = Task.Run(() => ProbeFocused(source.ProcessId));
+        return task.Wait(Budget)
+            ? Resolve(source, task.Result)
+            : new Outcome.Unavailable("Reading the selection timed out.");
     }
 
-    private static Probe ProbeBlocking()
+    public static async Task<Outcome> PollAsync(Source source, ClipboardSettings settings)
     {
-        var task = Task.Run(ProbeFocused);
-        return task.Wait(Budget) ? task.Result : default;
+        if (!source.IsForeground) return new Outcome.Unavailable("Focus changed while reading the selection.");
+        var processName = Native.ProcessNameOfWindow(source.Window);
+        if (processName == null) return new Outcome.Unavailable("The focused app could not be identified.");
+        if (CapturePolicy.IsIgnoredApp(processName, settings))
+            return new Outcome.Unavailable("The focused app is excluded from clipboard capture.");
+        var task = Task.Run(() => ProbeFocused(source.ProcessId));
+        return await Task.WhenAny(task, Task.Delay(Budget)) == task
+            ? Resolve(source, await task)
+            : new Outcome.Unavailable("Reading the selection timed out.");
     }
 
-    public static bool IsChromiumWindow(IntPtr hwnd) => Native.ClassNameOf(hwnd).StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal);
-
-    /// <summary>The selection of the foreground app. Must run before anything of ours takes focus.</summary>
-    public static Outcome Read()
+    private static Outcome Resolve(Source source, Probe probe)
     {
-        var fg = Native.GetForegroundWindow();
-        if (fg == IntPtr.Zero) return new Outcome.Nothing("no foreground window");
-        if (Native.IsOwnWindow(fg)) return new Outcome.Nothing("own window");
-        var process = Native.ProcessNameOfWindow(fg);
-        var probe = ProbeBlocking();
-        if (!probe.Answered) return new Outcome.Nothing("timed out");
-        if (probe.Text is { } text) return new Outcome.Found(new Selection(text, process));
-        if (!probe.HasTextPattern && IsChromiumWindow(fg)) return new Outcome.Waking(Native.ProcessIdOf(fg), process);
-        return new Outcome.Nothing(probe.HasTextPattern ? "nothing selected" : "no text pattern");
-    }
-
-    /// <summary>
-    /// One poll after <see cref="Outcome.Waking"/>: the focused element of <paramref name="processId"/>, if focus is
-    /// still there. The panel is shown without activation while this runs, so the app keeps its focus.
-    /// </summary>
-    public static async Task<(PollResult Result, string? Text)> PollAsync(int processId)
-    {
-        var probe = await ProbeAsync();
-        if (!probe.Answered || probe.ProcessId != processId) return (PollResult.Pending, null);
-        if (probe.Text != null) return (PollResult.Found, probe.Text);
-        // A text pattern with nothing selected is a real answer; no pattern yet means the tree is still building.
-        return (probe.HasTextPattern ? PollResult.Nothing : PollResult.Pending, null);
+        var sourceStillFocused = source.IsForeground;
+        return SelectionProbe.Classify(source.ProcessId, probe.ProcessId, sourceStillFocused,
+            probe.Answered, probe.SupportsSelection, probe.Text != null, source.IsChromium) switch
+        {
+            SelectionProbeResult.Selected => new Outcome.Found(probe.Text!),
+            SelectionProbeResult.ConfirmedEmpty => new Outcome.NothingSelected(),
+            SelectionProbeResult.Pending => new Outcome.Waking(source),
+            _ => new Outcome.Unavailable(sourceStillFocused
+                ? "The focused app did not expose a selection."
+                : "Focus changed while reading the selection."),
+        };
     }
 }
 
@@ -107,6 +108,10 @@ internal abstract record PanelState(TranslationLanguage Language)
 {
     /// <summary>Waiting for a Chromium app to build its accessibility tree ("Reading the selection…").</summary>
     public sealed record Reading(TranslationLanguage Language) : PanelState(Language);
+    public sealed record LoadingHistory(TranslationLanguage Language) : PanelState(Language);
+    public sealed record HistoryApproval(TranslationLanguage Language, TranslationLanguage? Requested, string Reason) : PanelState(Language);
+    public sealed record ProviderApproval(TranslationLanguage Language, string Source, TranslationBackend Backend,
+        bool CopySelection) : PanelState(Language);
     public sealed record Translating(TranslationLanguage Language, string Source) : PanelState(Language);
     public sealed record Done(TranslationLanguage Language, string Source, string Result) : PanelState(Language);
     public sealed record Failed(TranslationLanguage Language, string Source, string Message) : PanelState(Language);
@@ -114,13 +119,15 @@ internal abstract record PanelState(TranslationLanguage Language)
     /// <summary>The text that was sent ("" while reading, or for a failure with nothing to send).</summary>
     public string SentText => this switch
     {
+        ProviderApproval a => a.Source,
         Translating t => t.Source,
         Done d => d.Source,
         Failed f => f.Source,
         _ => "",
     };
 
-    public bool IsBusy => this is Reading or Translating;
+    public bool IsBusy => this is Reading or LoadingHistory or Translating;
+    public bool NeedsApproval => this is HistoryApproval or ProviderApproval;
 }
 
 /// <summary>
@@ -140,7 +147,7 @@ internal sealed class TranslationController
     private DispatcherTimer? _selectionPoll;
     private int _generation;
     private DateTime _lastRequest = DateTime.MinValue;
-    private IntPtr _previous;
+    private (IntPtr Window, int ProcessId) _previous;
 
     public PanelState? State { get; private set; }
     public TranslationOrigin Origin { get; private set; }
@@ -199,36 +206,40 @@ internal sealed class TranslationController
 
         // Read the selection before the panel takes focus away from it.
         var fg = Native.GetForegroundWindow();
-        if (!Native.IsOwnWindow(fg)) _previous = fg;
-        switch (SelectionReader.Read())
+        _previous = Native.IsOwnWindow(fg) ? default : (fg, Native.ProcessIdOf(fg));
+        HandleSelection(SelectionReader.Read(fg, _host.Settings.Current.Clipboard), language);
+    }
+
+    private void HandleSelection(SelectionReader.Outcome outcome, TranslationLanguage? language)
+    {
+        switch (outcome)
         {
-            case SelectionReader.Outcome.Found f:
-                TranslateSelectionOrLatest(language, f.Selection);
+            case SelectionReader.Outcome.Found found:
+                TranslateSource(language, found.Text, null);
                 break;
-            case SelectionReader.Outcome.Waking w:
-                AwaitSelection(w.ProcessId, w.ProcessName, language);
+            case SelectionReader.Outcome.NothingSelected:
+                _ = TranslateLatestAsync(language);
                 break;
-            case SelectionReader.Outcome.Nothing n:
-                AppHost.Log($"translate: no selection ({n.Reason})");
-                TranslateSelectionOrLatest(language, null);
+            case SelectionReader.Outcome.Waking waiting:
+                AwaitSelection(waiting.Source, language);
+                break;
+            case SelectionReader.Outcome.Unavailable unavailable:
+                Cancel();
+                Origin = TranslationOrigin.Selection;
+                Draft = "";
+                SetState(new PanelState.HistoryApproval(language ?? FallbackTarget, language, unavailable.Reason));
                 break;
         }
     }
 
-    /// <summary>
-    /// Polls a Chromium app that is building its accessibility tree, for up to <see cref="SelectionWakeTimeout"/>,
-    /// then translates what it found or falls back to history. The panel shows "Reading the selection…" without
-    /// taking focus meanwhile, so the selection stays focused in the app.
-    /// </summary>
-    private void AwaitSelection(int processId, string? processName, TranslationLanguage? language)
+    private void AwaitSelection(SelectionReader.Source source, TranslationLanguage? language)
     {
         Cancel();
         var gen = _generation;
         Origin = TranslationOrigin.Selection;
         Draft = "";
-        AppHost.Log($"translate: waiting for pid {processId} to build its accessibility tree");
         SetState(new PanelState.Reading(language ?? FallbackTarget), activate: false);
-        var deadline = DateTime.UtcNow + SelectionWakeTimeout;
+        var elapsed = Stopwatch.StartNew();
         var busy = false;
         var timer = _selectionPoll = new DispatcherTimer { Interval = SelectionPollInterval };
         timer.Tick += async (_, _) =>
@@ -240,44 +251,62 @@ internal sealed class TranslationController
                 return;
             }
             busy = true;
-            var (result, text) = await SelectionReader.PollAsync(processId);
+            var outcome = await SelectionReader.PollAsync(source, _host.Settings.Current.Clipboard);
             busy = false;
             if (gen != _generation) return;
-            if (result == SelectionReader.PollResult.Pending && DateTime.UtcNow < deadline) return;
+            if (elapsed.Elapsed >= SelectionWakeTimeout)
+                outcome = new SelectionReader.Outcome.Unavailable("Reading the selection timed out.");
+            if (outcome is SelectionReader.Outcome.Waking) return;
             timer.Stop();
             _selectionPoll = null;
-            if (result != SelectionReader.PollResult.Found) AppHost.Log($"translate: no selection after waiting ({result})");
-            TranslateSelectionOrLatest(language, text != null ? new SelectionReader.Selection(text, processName) : null);
+            HandleSelection(outcome, language);
         };
         timer.Start();
     }
 
-    /// <summary>The selection, unless it comes from an ignored app; otherwise the newest text in history.</summary>
-    /// <summary>The default-language target before the text is known (reading, or a failure with nothing to send).</summary>
+    /// <summary>The default-language target before the source text is known.</summary>
     private TranslationLanguage FallbackTarget => _host.Settings.Current.Translation.TargetFromOther;
 
     private TranslationLanguage TargetFor(TranslationLanguage? requested, string text) =>
         requested ?? _host.Settings.Current.Translation.TargetForText(text);
 
-    private void TranslateSelectionOrLatest(TranslationLanguage? requested, SelectionReader.Selection? selection)
+    private async Task TranslateLatestAsync(TranslationLanguage? requested)
+    {
+        Cancel();
+        var gen = _generation;
+        var sequence = Native.GetClipboardSequenceNumber();
+        Origin = TranslationOrigin.History;
+        Draft = "";
+        SetState(new PanelState.LoadingHistory(requested ?? FallbackTarget));
+        // Let any queued capture for the current clipboard change reach history
+        // before selecting a row. The sequence can advance or be skipped.
+        for (var attempt = 0; attempt < 20 && gen == _generation
+            && sequence == Native.GetClipboardSequenceNumber() && _host.Monitor.ProcessedSequence != sequence; attempt++)
+            await Task.Delay(25);
+        if (gen != _generation) return;
+        try
+        {
+            ClipItem? latest = null;
+            await _host.Monitor.Enqueue(() => latest = _host.Clips.NewestText());
+            if (gen == _generation) TranslateSource(requested, null, latest);
+        }
+        catch (Exception)
+        {
+            if (gen == _generation)
+                Fail("Couldn’t read clipboard history.", requested ?? FallbackTarget, TranslationOrigin.History);
+        }
+    }
+
+    private void TranslateSource(TranslationLanguage? requested, string? selection, ClipItem? newest)
     {
         var language = requested ?? FallbackTarget;
         var clip = _host.Settings.Current.Clipboard;
-        if (selection?.ProcessName is { } proc && CapturePolicy.IsIgnoredApp(proc, clip))
-        {
-            AppHost.Log($"translate: selection in ignored app {proc} not used");
-            selection = null;
-        }
-
-        var newest = _host.Clips.NewestText();
-        switch (SourceDecision.Decide(selection?.Text, newest, clip.CharacterLimit))
+        switch (SourceDecision.Decide(selection, newest, clip.CharacterLimit))
         {
             case SourceDecision.FromSelection s:
                 AppHost.Log("translate source: selection");
-                // The user asked for a translated selection to be copied too, so the original sits in history
-                // beside its translation. Written directly — never a simulated Ctrl+C.
-                if (_host.Settings.Current.Translation.CopiesSelection) Paster.CopyText(s.Text);
-                Translate(s.Text, TargetFor(requested, s.Text), TranslationOrigin.Selection);
+                Translate(s.Text, TargetFor(requested, s.Text), TranslationOrigin.Selection,
+                    copySelection: _host.Settings.Current.Translation.CopiesSelection);
                 break;
             case SourceDecision.FromHistory h when !ClipText.IsBlank(h.Item.TextContent):
                 AppHost.Log("translate source: clipboard history");
@@ -304,7 +333,7 @@ internal sealed class TranslationController
     public void TranslateDraft(TranslationLanguage? language)
     {
         var text = Draft;
-        if (ClipText.IsBlank(text)) return;
+        if (State is { NeedsApproval: true } || ClipText.IsBlank(text)) return;
         Translate(text, TargetFor(language, text), IsDraftEdited ? TranslationOrigin.Edited : Origin);
     }
 
@@ -315,21 +344,63 @@ internal sealed class TranslationController
         TranslateDraft(State?.Language ?? TranslationLanguage.English);
     }
 
-    public void Translate(string text, TranslationLanguage language, TranslationOrigin origin)
+    private void Translate(string text, TranslationLanguage language, TranslationOrigin origin, bool copySelection = false)
     {
         Cancel();
         Origin = origin;
         Draft = text;
+        var settings = _host.Settings.Current.Translation;
+        var backend = settings.Backend;
+        if (!settings.HasAcknowledgedProvider(backend))
+        {
+            SetState(new PanelState.ProviderApproval(language, text, backend, copySelection), backend: backend);
+            return;
+        }
+        StartTranslation(text, language, backend, copySelection);
+    }
+
+    public void Approve()
+    {
+        switch (State)
+        {
+            case PanelState.HistoryApproval h:
+                _ = TranslateLatestAsync(h.Requested);
+                break;
+            case PanelState.ProviderApproval p:
+                StartTranslation(p.Source, p.Language, p.Backend, p.CopySelection, acknowledge: true);
+                break;
+        }
+    }
+
+    private void StartTranslation(string text, TranslationLanguage language, TranslationBackend backend,
+        bool copySelection, bool acknowledge = false)
+    {
+        var settings = _host.Settings.Current.Translation;
+        var executable = new CliLocator().Resolve(backend, settings.PathFor(backend));
+        if (executable == null)
+        {
+            SetState(new PanelState.Failed(language, text, TranslationErrors.NotFound(backend)), backend: backend);
+            return;
+        }
+        if (acknowledge)
+        {
+            try { _host.Settings.Update(s => s.Translation.AcknowledgeProvider(backend)); }
+            catch (Exception)
+            {
+                SetState(new PanelState.Failed(language, text, "Couldn’t save the translation preference."), backend: backend);
+                return;
+            }
+        }
+        var model = settings.ModelFor(backend);
+        var copies = settings.CopiesResult;
         var gen = ++_generation;
         var cts = _cts = new CancellationTokenSource();
-        SetState(new PanelState.Translating(language, text));
-        var settings = _host.Settings.Current.Translation;
-        var copies = settings.CopiesResult;
-        AppHost.Log($"translate start: {text.Length} chars -> {language} via {settings.Backend}");
+        if (copySelection) Paster.CopyText(text);
+        SetState(new PanelState.Translating(language, text), backend: backend);
         _ = Task.Run(async () =>
         {
             TranslationOutcome outcome;
-            try { outcome = await CliRunner.TranslateAsync(settings, new CliLocator(), language, text, cts.Token); }
+            try { outcome = await CliRunner.TranslateAsync(backend, executable, model, language, text, cts.Token); }
             catch (OperationCanceledException) { return; }
             catch (Exception e) { outcome = new TranslationOutcome.Failure(e.Message); }
             Application.Current.Dispatcher.Invoke(() =>
@@ -341,18 +412,18 @@ internal sealed class TranslationController
                         AppHost.Log($"translate done: {s.Text.Length} chars");
                         // Deliberately not suppressed: the translation lands in history like any copy.
                         if (copies) Paster.CopyText(s.Text);
-                        SetState(new PanelState.Done(language, text, s.Text));
+                        SetState(new PanelState.Done(language, text, s.Text), backend: backend);
                         break;
                     case TranslationOutcome.Failure f:
                         AppHost.Log("translate failed");
-                        SetState(new PanelState.Failed(language, text, f.Message));
+                        SetState(new PanelState.Failed(language, text, f.Message), backend: backend);
                         break;
                 }
             });
         });
     }
 
-    private void SetState(PanelState state, bool activate = true)
+    private void SetState(PanelState state, bool activate = true, TranslationBackend? backend = null)
     {
         State = state;
         if (_panel == null)
@@ -360,7 +431,7 @@ internal sealed class TranslationController
             _panel = new TranslationPanel(this, _host);
             _panel.Closed += (_, _) => _panel = null;
         }
-        _panel.Render(state, Origin, _host.Settings.Current.Translation.Backend);
+        _panel.Render(state, Origin, backend ?? _host.Settings.Current.Translation.Backend);
         if (!_panel.IsVisible) _panel.ShowPlaced(activate);
         else if (activate) _panel.ActivateIfInactive();
     }
@@ -392,6 +463,9 @@ internal sealed class TranslationController
         _panel = null;
         State = null;
         Draft = "";
-        if (_previous != IntPtr.Zero) Native.ForceForeground(_previous);
+        if (_previous.ProcessId > 0 && Native.IsOwnWindow(Native.GetForegroundWindow())
+            && Native.ProcessIdOf(_previous.Window) == _previous.ProcessId)
+            Native.ForceForeground(_previous.Window);
+        _previous = default;
     }
 }

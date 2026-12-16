@@ -38,13 +38,13 @@ struct RichTextView: NSViewRepresentable {
         let targetPath = rtfPath
         textView.textStorage?.setAttributedString(NSAttributedString(string: ""))
         textView.scroll(.zero)
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak textView, weak coordinator = context.coordinator] in
             let attr = (try? NSAttributedString(
                 url: URL(fileURLWithPath: targetPath),
                 options: [.documentType: NSAttributedString.DocumentType.rtf],
                 documentAttributes: nil))
                 ?? NSAttributedString(string: "")
-            DispatchQueue.main.async { [weak textView, weak coordinator = context.coordinator] in
+            DispatchQueue.main.async { [weak textView, weak coordinator] in
                 guard let textView, coordinator?.loadedPath == targetPath else { return }
                 textView.textStorage?.setAttributedString(attr)
                 textView.scroll(.zero)

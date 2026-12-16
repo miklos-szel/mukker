@@ -39,6 +39,7 @@ final class DictationService: ObservableObject {
     private var forcedLanguage: DictationLanguage?
     private var pendingLanguage: DictationLanguage?
     private var generation = 0
+    private var pasteTarget: ActiveAppTracker.PasteTarget?
     private var cancellables: Set<AnyCancellable> = []
 
     private init() {
@@ -134,7 +135,7 @@ final class DictationService: ObservableObject {
             return false
         }
 
-        ActiveAppTracker.shared.captureFrontmost()
+        pasteTarget = ActiveAppTracker.captureDictationTarget()
         TranscriptionEngine.shared.prewarm(model)
         do {
             try recorder.start(deviceUID: settings.microphoneUID)
@@ -203,15 +204,18 @@ final class DictationService: ObservableObject {
             showNotice("Nothing heard.")
             return
         }
-        state = .idle
-        // Dictation's overlay is non-activating, so the user is already focused
-        // in their target app (including Mukker's own text fields or an app they
-        // switched to mid-recording). Only reactivate an older external app if
-        // Mukker is active without a text view focused.
-        let editingInMukker = NSApp.isActive && (NSApp.keyWindow?.firstResponder is NSText)
-        let shouldReactivate = NSApp.isActive && !editingInMukker
-        Paster.shared.pasteText(text, reactivate: shouldReactivate)
-        playSound(.paste)
+        let target = pasteTarget
+        pasteTarget = nil
+        let token = generation
+        Paster.shared.pasteDictation(text, target: target) { [weak self] result in
+            guard let self, self.generation == token else { return }
+            if let message = result.notice {
+                self.showNotice(message)
+            } else {
+                self.state = .idle
+                self.playSound(.paste)
+            }
+        }
     }
 
     /// Trims what the model returns and optionally adds one trailing space, so

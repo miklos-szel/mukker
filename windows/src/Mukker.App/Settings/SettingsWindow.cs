@@ -272,12 +272,24 @@ internal sealed partial class SettingsWindow : Window
         Toggle(h, "Paste into the previous app (otherwise only copy)", s => s.Clipboard.AutoPasteEnabled, (s, v) => s.Clipboard.AutoPasteEnabled = v);
         Toggle(h, "Show formatted text as plain text in the preview", s => s.Clipboard.PlainTextPreview, (s, v) => s.Clipboard.PlainTextPreview = v);
         var clear = new Button { Content = "Clear History…", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0) };
-        clear.Click += (_, _) =>
+        var usage = new TextBlock { Text = "Calculating history size…", TextWrapping = TextWrapping.Wrap };
+        async void RefreshSize(object? sender, EventArgs args)
         {
-            if (MessageBox.Show(this, "Delete every unpinned item from the clipboard history? Pinned items are kept.", "Clear History",
-                    MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK)
-                _host.Clips.ClearUnpinned();
+            if (!usage.IsLoaded) return;
+            try
+            {
+                var info = await System.Threading.Tasks.Task.Run(() => _host.Clips.Usage());
+                usage.Text = $"{info.Count:N0} items · {info.Bytes / 1048576.0:N2} MiB of clipboard content";
+            }
+            catch { usage.Text = "History size unavailable"; }
+        }
+        usage.Loaded += (_, _) => RefreshSize(null, EventArgs.Empty);
+        clear.Click += async (_, _) =>
+        {
+            await Mukker.App.Clipboard.ClearHistoryDialog.Show(_host, this);
+            RefreshSize(null, EventArgs.Empty);
         };
+        h.Children.Add(usage);
         h.Children.Add(clear);
 
         var p = Section(root, "Popup");
@@ -342,7 +354,7 @@ internal sealed partial class SettingsWindow : Window
         var sc = Section(root, "Scrolling capture");
         Choice(sc, "Maximum height", new[] { 5000, 10000, 20000, 40000 }.Select(n => (n, $"{n:N0} px")).ToArray(), s => s.Capture.ScrollMaxHeight, (s, v) => s.Capture.ScrollMaxHeight = v);
         SliderRow(sc, "Speed", 0, 1, 0.1, s => s.Capture.ScrollSpeed, (s, v) => s.Capture.ScrollSpeed = v, v => $"{v:P0}");
-        Caption(sc, "Select the area, then Mukker scrolls it and stitches the frames. Press Esc to stop early. Sticky headers can show up repeated.");
+        Caption(sc, "Select the area, then Mukker scrolls it and stitches the frames. Press Esc to finish early. Wide captures may stop below the selected height to keep the output bitmap within 256 MiB.");
         return root;
     }
 
@@ -376,7 +388,7 @@ internal sealed partial class SettingsWindow : Window
         Caption(g, "They work even when Mukker isn't focused; pressing one again while the panel is open closes it — or, once you've edited the text in the panel, translates that instead.");
         Toggle(g, "Copy the selected text to the clipboard", s => s.Translation.CopiesSelection, (s, v) => s.Translation.CopiesSelection = v);
         Toggle(g, "Copy the translation to the clipboard", s => s.Translation.CopiesResult, (s, v) => s.Translation.CopiesResult = v);
-        Caption(g, "A selection is read through UI Automation (never a simulated Ctrl+C) and, unless switched off above, copied so it lands in the clipboard history beside its translation. Chromium-based browsers and Electron apps build their accessibility data only when asked, so the first press in such an app can take a second or two; apps that don't expose a selection get the clipboard text.");
+        Caption(g, "A selection is read through UI Automation (never a simulated Ctrl+C) and, unless switched off above, copied so it lands in the clipboard history beside its translation. Chromium-based browsers and Electron apps build their accessibility data only when asked, so the first press in such an app can take a second or two. If the selection can’t be read, you’ll be asked before using clipboard history.");
 
         var targets = Section(root, "Default target");
         var languages = Enum.GetValues<TranslationLanguage>().Select(l => (l, l.Label())).ToArray();

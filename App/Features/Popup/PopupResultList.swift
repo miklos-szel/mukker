@@ -6,6 +6,7 @@ import SwiftUI
 /// Auto-scrolls the selected row into view when selection changes via arrows.
 struct PopupResultList: View {
     @EnvironmentObject var vm: PopupViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -24,13 +25,28 @@ struct PopupResultList: View {
                                 .onAppear { vm.onClipRowAppear(result) }
                         }
                     }
+                    if !vm.results.isEmpty, vm.clipLoadFailed {
+                        historyError
+                    }
                 }
                 .padding(.bottom, 6)
             }
             .background(PopupPalette.list)
+            .overlay {
+                if vm.results.isEmpty {
+                    if vm.clipLoadFailed {
+                        historyError
+                    } else if vm.isLoadingClips {
+                        ProgressView(vm.query.isEmpty ? "Loading history…" : "Searching…")
+                            .controlSize(.small)
+                    } else {
+                        emptyState
+                    }
+                }
+            }
             .onChange(of: vm.scrollTick) { _, _ in
                 guard let id = vm.selectedId else { return }
-                withAnimation(.easeOut(duration: 0.08)) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.08)) {
                     proxy.scrollTo(id, anchor: .center)
                 }
             }
@@ -40,11 +56,42 @@ struct PopupResultList: View {
         .id(vm.showGeneration)
     }
 
+    private var emptyState: some View {
+        VStack(spacing: 6) {
+            if vm.query.isEmpty {
+                Text("Clipboard history is empty").fontWeight(.semibold)
+                Text("Copy text, an image, or a file to see it here.")
+                    .foregroundStyle(PopupPalette.secondaryText)
+            } else {
+                Text("No matches").fontWeight(.semibold)
+                Text("Try different search terms.")
+                    .foregroundStyle(PopupPalette.secondaryText)
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(PopupPalette.primaryText)
+        .multilineTextAlignment(.center)
+        .padding(12)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var historyError: some View {
+        VStack(spacing: 6) {
+            Text("Couldn’t load clipboard history.")
+            Button("Try Again", action: vm.retryClipPage)
+                .buttonStyle(.borderless)
+                .foregroundStyle(PopupPalette.accent)
+        }
+        .font(.callout)
+        .foregroundStyle(PopupPalette.primaryText)
+        .padding(12)
+    }
+
     private func row(for result: PopupResult) -> some View {
         PopupRow(
             result: result,
             isSelected: vm.selectedId == result.id,
-            onTap: { vm.selectedId = result.id },
+            onTap: { vm.select(result) },
             onActivate: { vm.activate(result) }
         )
         .id(result.id)
@@ -58,7 +105,8 @@ struct PopupSectionHeader: View {
         HStack {
             Text(title.uppercased())
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(PopupTheme.tertiaryText)
+                .foregroundStyle(PopupPalette.secondaryText)
+                .accessibilityAddTraits(.isHeader)
                 .tracking(0.8)
             Spacer()
         }
@@ -79,16 +127,17 @@ struct PopupRow: View {
         HStack(spacing: 9) {
             leadingIcon
                 .frame(width: 20, height: 20)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) {
                 Text(title)
                     .font(.system(size: 13, weight: titleWeight))
-                    .foregroundStyle(isSelected ? Color.white : PopupTheme.primaryText)
+                    .foregroundStyle(isSelected ? Color.white : PopupPalette.primaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 if let secondary = secondaryText {
                     Text(secondary)
                         .font(.system(size: 10, design: secondaryMonospaced ? .monospaced : .default))
-                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : PopupTheme.secondaryText)
+                        .foregroundStyle(isSelected ? Color.white : PopupPalette.secondaryText)
                         .lineLimit(1)
                 }
             }
@@ -121,6 +170,8 @@ struct PopupRow: View {
         .simultaneousGesture(TapGesture().onEnded { onTap() })
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default, onActivate)
     }
 
     private var titleWeight: Font.Weight {
@@ -160,13 +211,13 @@ struct PopupRow: View {
                 .resizable()
                 .scaledToFit()
                 .padding(2)
-                .foregroundStyle(isSelected ? Color.white : PopupTheme.star)
+                .foregroundStyle(isSelected ? Color.white : PopupPalette.star)
         case .snippet:
             Image(systemName: "star.fill")
                 .resizable()
                 .scaledToFit()
                 .padding(4)
-                .foregroundStyle(isSelected ? Color.white : PopupTheme.star)
+                .foregroundStyle(isSelected ? Color.white : PopupPalette.star)
         case .clip(let item):
             switch item.kind {
             case .text:
@@ -187,7 +238,7 @@ struct PopupRow: View {
                     .resizable()
                     .scaledToFit()
                     .padding(4)
-                    .foregroundStyle(isSelected ? Color.white : PopupTheme.secondaryText)
+                    .foregroundStyle(isSelected ? Color.white : PopupPalette.secondaryText)
             }
         }
     }
@@ -197,15 +248,17 @@ struct PopupRow: View {
         switch result {
         case .collection:
             Image(systemName: "arrow.turn.down.right")
-                .foregroundStyle(isSelected ? Color.white : PopupTheme.tertiaryText)
+                .foregroundStyle(isSelected ? Color.white : PopupPalette.secondaryText)
                 .font(.system(size: 11))
+                .accessibilityHidden(true)
         case .snippet:
             EmptyView()
         case .clip(let k):
             if k.pinned {
                 Image(systemName: "pin.fill")
-                    .foregroundStyle(isSelected ? Color.white : PopupTheme.accent)
+                    .foregroundStyle(isSelected ? Color.white : PopupPalette.accent)
                     .font(.system(size: 10))
+                    .accessibilityLabel("Pinned")
             }
         }
     }
@@ -222,7 +275,7 @@ struct PopupRow: View {
                 .resizable()
                 .scaledToFit()
                 .padding(4)
-                .foregroundStyle(isSelected ? Color.white : PopupTheme.secondaryText)
+                .foregroundStyle(isSelected ? Color.white : PopupPalette.secondaryText)
         }
     }
 }

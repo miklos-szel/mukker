@@ -293,8 +293,8 @@ internal static class Native
 
     public static void SendKeys(params INPUT[] inputs) => SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
 
-    /// <summary>Releases modifiers that may still be held from the hotkey, then sends Ctrl+V.</summary>
-    public static void SendPaste()
+    /// <summary>Builds Ctrl+V with releases for any conflicting modifiers held from the hotkey.</summary>
+    public static INPUT[] PasteKeys()
     {
         const ushort VK_CONTROL = 0x11, VK_SHIFT = 0x10, VK_MENU = 0x12, VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_V = 0x56;
         var list = new System.Collections.Generic.List<INPUT>();
@@ -304,7 +304,7 @@ internal static class Native
         list.Add(Key(VK_V, false));
         list.Add(Key(VK_V, true));
         list.Add(Key(VK_CONTROL, true));
-        SendKeys(list.ToArray());
+        return list.ToArray();
     }
 
     public static void SendWheel(int notches)

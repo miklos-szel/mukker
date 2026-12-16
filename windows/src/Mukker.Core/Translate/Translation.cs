@@ -86,6 +86,22 @@ public static class LanguageDetector
     }
 }
 
+/// <summary>Classifies a selection probe only after checking its source process and focus.</summary>
+public enum SelectionProbeResult { Selected, ConfirmedEmpty, Pending, Unavailable }
+
+public static class SelectionProbe
+{
+    public static SelectionProbeResult Classify(int sourceProcess, int focusedProcess, bool sourceStillFocused,
+        bool answered, bool textSelectionSupported, bool hasText, bool mayBeBuildingTree)
+    {
+        if (sourceProcess <= 0 || !sourceStillFocused || !answered || (focusedProcess != 0 && focusedProcess != sourceProcess))
+            return SelectionProbeResult.Unavailable;
+        if (focusedProcess == sourceProcess && textSelectionSupported)
+            return hasText ? SelectionProbeResult.Selected : SelectionProbeResult.ConfirmedEmpty;
+        return mayBeBuildingTree ? SelectionProbeResult.Pending : SelectionProbeResult.Unavailable;
+    }
+}
+
 /// <summary>Where the translated text came from: the focused app's selection, the newest history entry, or the panel's edited source.</summary>
 public enum TranslationOrigin { Selection, History, Edited }
 
@@ -448,13 +464,9 @@ public static class CliRunner
     }
 
     /// <summary>Full translation: build the command, run it in a temp dir, interpret the result. Throws on cancel.</summary>
-    public static async Task<TranslationOutcome> TranslateAsync(TranslationSettings settings, CliLocator locator,
-        TranslationLanguage language, string text, CancellationToken ct)
+    public static async Task<TranslationOutcome> TranslateAsync(TranslationBackend backend, ResolvedExecutable executable,
+        string model, TranslationLanguage language, string text, CancellationToken ct)
     {
-        var backend = settings.Backend;
-        var exe = locator.Resolve(backend, settings.PathFor(backend));
-        if (exe == null) return new TranslationOutcome.Failure(TranslationErrors.NotFound(backend));
-
         var root = Path.Combine(Path.GetTempPath(), "translate-" + Guid.NewGuid().ToString("N"));
         var work = Path.Combine(root, "work");
         try
@@ -462,7 +474,7 @@ public static class CliRunner
             try { Directory.CreateDirectory(work); }
             catch { return new TranslationOutcome.Failure("Could not create a temporary folder for the translation."); }
             var outputFile = Path.Combine(root, "last-message.txt");
-            var cmd = CliArguments.Build(backend, exe, language, text, settings.ModelFor(backend), outputFile);
+            var cmd = CliArguments.Build(backend, executable, language, text, model, outputFile);
             CliResult result;
             try { result = await RunAsync(cmd, work, Timeout, ct); }
             catch (OperationCanceledException) { throw; }

@@ -87,6 +87,25 @@ struct TranslationView: View {
                     .foregroundStyle(PopupTheme.secondaryText)
                 Spacer(minLength: 0)
             }
+        case let .approval(approval, source, _, backend):
+            VStack(alignment: .leading, spacing: 10) {
+                if !source.isEmpty {
+                    ScrollView {
+                        Text(source)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 80)
+                }
+                Text(approval.message(for: backend))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(PopupTheme.primaryText)
+                Button(approval.actionTitle) { service.approve() }
+                    .buttonStyle(.borderedProminent)
+                Spacer(minLength: 0)
+            }
+        case .loadingHistory:
+            Text("Reading clipboard history…").foregroundStyle(PopupTheme.secondaryText)
         case .running(let source, _, _) where source.isEmpty:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -171,7 +190,7 @@ struct TranslationView: View {
             Spacer()
             // No `.cancelAction`: Esc goes through the panel, which keeps
             // edited text on screen.
-            Button("Close", action: onClose)
+            Button(service.state.needsApproval ? "Cancel" : "Close", action: onClose)
         }
         .controlSize(.small)
         .padding(.horizontal, 14)
@@ -198,7 +217,7 @@ struct TranslationView: View {
 
     /// Re-translating needs text in the source field, and no request running.
     private var canRetranslate: Bool {
-        !service.state.isRunning && !SelectedTextReader.isBlank(service.draft)
+        !service.state.isRunning && !service.state.needsApproval && !SelectedTextReader.isBlank(service.draft)
     }
 
     private func copy() {

@@ -120,7 +120,7 @@ public sealed class AppHost : IDisposable
         Chime.Reschedule();
         _retentionTimer.Start();
         SweepRetention();
-        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+        _ = Monitor.Enqueue(() =>
         {
             try { Clips.RemoveOrphanedSidecarFiles(); } catch (Exception e) { Log($"orphan sweep: {e.Message}"); }
         });
@@ -179,14 +179,17 @@ public sealed class AppHost : IDisposable
         });
     }
 
-    public void SweepRetention()
+    private void SweepRetention()
     {
-        try
+        _ = Monitor.Enqueue(() =>
         {
-            Retention.Sweep(DateTime.Now);
-            Retention.Trim();
-        }
-        catch (Exception e) { Log($"retention: {e.Message}"); }
+            try
+            {
+                Retention.Sweep(DateTime.Now);
+                Retention.Trim();
+            }
+            catch (Exception e) { Log($"retention: {e.Message}"); }
+        });
     }
 
     public void OpenSettings(string? tab = null)

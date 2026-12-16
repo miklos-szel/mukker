@@ -19,12 +19,13 @@ struct PopupSearchField: NSViewRepresentable {
         field.placeholderAttributedString = NSAttributedString(
             string: placeholder,
             attributes: [
-                .foregroundColor: PopupTheme.searchPlaceholderColor,
+                .foregroundColor: PopupPalette.searchPlaceholderColor,
                 .font: NSFont.systemFont(ofSize: 18, weight: .regular)
             ]
         )
         field.font = NSFont.systemFont(ofSize: 18, weight: .regular)
-        field.textColor = PopupTheme.searchTextColor
+        field.textColor = PopupPalette.searchTextColor
+        field.setAccessibilityLabel(placeholder)
         field.backgroundColor = .clear
         field.drawsBackground = false
         field.isBordered = false
@@ -42,16 +43,20 @@ struct PopupSearchField: NSViewRepresentable {
         if nsView.stringValue != text {
             nsView.stringValue = text
         }
-        if context.coordinator.lastPlaceholder != placeholder {
+        let color = PopupPalette.searchPlaceholderColor
+        if context.coordinator.lastPlaceholder != placeholder || context.coordinator.lastPlaceholderColor != color {
             context.coordinator.lastPlaceholder = placeholder
+            context.coordinator.lastPlaceholderColor = color
+            nsView.setAccessibilityLabel(placeholder)
             nsView.placeholderAttributedString = NSAttributedString(
                 string: placeholder,
                 attributes: [
-                    .foregroundColor: PopupTheme.searchPlaceholderColor,
+                    .foregroundColor: color,
                     .font: NSFont.systemFont(ofSize: 18, weight: .regular)
                 ]
             )
         }
+        nsView.textColor = PopupPalette.searchTextColor
         context.coordinator.parent = self
     }
 
@@ -62,6 +67,7 @@ struct PopupSearchField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: PopupSearchField
         var lastPlaceholder: String
+        var lastPlaceholderColor: NSColor?
         init(parent: PopupSearchField) {
             self.parent = parent
             self.lastPlaceholder = parent.placeholder

@@ -40,6 +40,52 @@ public sealed class SnippetRepository
         return list;
     }
 
+    public List<(SnippetCollection Collection, int Count)> CollectionsWithSnippetCounts(CancellationToken cancellationToken = default)
+    {
+        var list = new List<(SnippetCollection, int)>();
+        _db.Read("""
+            SELECT c.id, c.name, c.keywordPrefix, c.keywordSuffix, c.createdAt, COALESCE(s.total, 0)
+            FROM collections c
+            LEFT JOIN (
+                SELECT collectionId, COUNT(*) AS total FROM snippets GROUP BY collectionId
+            ) s ON c.id = s.collectionId
+            ORDER BY c.name COLLATE NOCASE
+            """, null, r =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            list.Add((MapCollection(r), r.GetInt32(5)));
+        });
+        return list;
+    }
+
+    public List<Snippet> SearchByName(string query, long? collectionId = null, int? limit = null,
+        CancellationToken cancellationToken = default)
+    {
+        var results = new List<Snippet>();
+        var needle = query.ToLowerInvariant();
+        var scope = collectionId.HasValue ? "WHERE collectionId = $collectionId" : "";
+        _db.Read($"SELECT {SnippetCols} FROM snippets {scope} ORDER BY name COLLATE NOCASE", p =>
+        {
+            if (collectionId.HasValue) p.AddWithValue("$collectionId", collectionId.Value);
+        }, r =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (limit.HasValue && results.Count >= limit.Value) return;
+            if (needle.Length == 0 || r.GetString(2).ToLowerInvariant().Contains(needle)
+                || (!r.IsDBNull(3) && r.GetString(3).ToLowerInvariant().Contains(needle)))
+                results.Add(MapSnippet(r));
+        });
+        return results;
+    }
+
+    public List<string> SnippetNames(long collectionId)
+    {
+        var names = new List<string>();
+        _db.Read("SELECT name FROM snippets WHERE collectionId = $c ORDER BY name COLLATE NOCASE",
+            p => p.AddWithValue("$c", collectionId), r => names.Add(r.GetString(0)));
+        return names;
+    }
+
     public SnippetCollection? Collection(long id)
     {
         SnippetCollection? c = null;

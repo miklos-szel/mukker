@@ -7,10 +7,11 @@
     <Window.Resources>
         <DataTemplate DataType="{x:Type local:HeaderRow}">
             <DockPanel Margin="4,8,4,2">
-                <TextBlock Text="‹ All" Foreground="{StaticResource Accent}" FontSize="11" FontWeight="SemiBold" Margin="0,0,8,0"
-                           Cursor="Hand" MouseLeftButtonUp="BackClicked">
-                    <TextBlock.Style>
-                        <Style TargetType="TextBlock">
+                <Button Content="‹ All" Foreground="{DynamicResource PopupForeground}" FontSize="11" FontWeight="SemiBold"
+                        Margin="0,0,8,0" Padding="4,0" Cursor="Hand" Click="BackClicked"
+                        Background="Transparent" BorderThickness="0" AutomationProperties.Name="Back to all collections">
+                    <Button.Style>
+                        <Style TargetType="Button">
                             <Setter Property="Visibility" Value="Collapsed" />
                             <Style.Triggers>
                                 <DataTrigger Binding="{Binding CanGoBack}" Value="True">
@@ -18,18 +19,18 @@
                                 </DataTrigger>
                             </Style.Triggers>
                         </Style>
-                    </TextBlock.Style>
-                </TextBlock>
-                <TextBlock Text="{Binding Title}" Foreground="{StaticResource InkSoft}" FontSize="11" FontWeight="SemiBold" />
+                    </Button.Style>
+                </Button>
+                <TextBlock Text="{Binding Title}" Foreground="{DynamicResource PopupMuted}" FontSize="11" FontWeight="SemiBold" />
             </DockPanel>
         </DataTemplate>
         <DataTemplate x:Key="RowTemplate">
             <DockPanel Margin="2,3">
                 <TextBlock DockPanel.Dock="Left" Text="{Binding Glyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14"
-                           Width="22" VerticalAlignment="Center" Foreground="{StaticResource InkSoft}" />
+                           Width="22" VerticalAlignment="Center" />
                 <StackPanel>
                     <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" FontSize="13" />
-                    <TextBlock Text="{Binding Subtitle}" TextTrimming="CharacterEllipsis" FontSize="11" Foreground="{StaticResource InkSoft}" />
+                    <TextBlock Text="{Binding Subtitle}" TextTrimming="CharacterEllipsis" FontSize="11" />
                 </StackPanel>
             </DockPanel>
         </DataTemplate>
@@ -42,9 +43,9 @@
         <DataTemplate DataType="{x:Type local:ClipRow}">
             <DockPanel Margin="2,3">
                 <TextBlock DockPanel.Dock="Left" Text="{Binding Glyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14"
-                           Width="22" VerticalAlignment="Center" Foreground="{StaticResource InkSoft}" />
+                           Width="22" VerticalAlignment="Center" />
                 <TextBlock DockPanel.Dock="Right" Text="&#xE718;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11"
-                           VerticalAlignment="Center" Foreground="{StaticResource Accent}" Margin="6,0,2,0">
+                           VerticalAlignment="Center" Margin="6,0,2,0">
                     <TextBlock.Style>
                         <Style TargetType="TextBlock">
                             <Setter Property="Visibility" Value="Collapsed" />
@@ -58,14 +59,15 @@
                 </TextBlock>
                 <StackPanel>
                     <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" FontSize="13" />
-                    <TextBlock Text="{Binding Subtitle}" TextTrimming="CharacterEllipsis" FontSize="11" Foreground="{StaticResource InkSoft}" />
+                    <TextBlock Text="{Binding Subtitle}" TextTrimming="CharacterEllipsis" FontSize="11" />
                 </StackPanel>
             </DockPanel>
         </DataTemplate>
 
         <Style x:Key="RowStyle" TargetType="ListBoxItem">
             <Setter Property="Padding" Value="6,1" />
-            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Foreground" Value="{DynamicResource PopupForeground}" />
+            <Setter Property="AutomationProperties.Name" Value="{Binding Title}" />
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
             <Setter Property="Template">
                 <Setter.Value>
@@ -75,11 +77,31 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#F0F0F2" />
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource PopupHover}" />
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="{StaticResource Selection}" />
-                                <Setter Property="TextElement.Foreground" Value="White" />
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource PopupSelection}" />
+                                <Setter Property="Foreground" Value="{DynamicResource PopupSelectedForeground}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="PopupIconButton" TargetType="Button" BasedOn="{StaticResource IconButton}">
+            <Setter Property="Foreground" Value="{DynamicResource PopupForeground}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="IconBackground" Background="Transparent" CornerRadius="6">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="IconBackground" Property="Background" Value="{DynamicResource PopupHover}" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="IconBackground" Property="Background" Value="{DynamicResource PopupHover}" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -96,6 +118,7 @@
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition x:Name="ListColumn" Width="0.46*" />
@@ -103,17 +126,19 @@
                 <ColumnDefinition Width="0.54*" />
             </Grid.ColumnDefinitions>
 
-            <Border Grid.ColumnSpan="3" BorderBrush="{StaticResource Hairline}" BorderThickness="0,0,0,1" Padding="12,10">
+            <Border Grid.ColumnSpan="3" BorderBrush="{DynamicResource PopupDivider}" BorderThickness="0,0,0,1" Padding="12,10">
                 <DockPanel>
                     <TextBlock DockPanel.Dock="Left" Text="&#xE721;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="15"
-                               VerticalAlignment="Center" Foreground="{StaticResource InkSoft}" Margin="2,0,10,0" />
-                    <Button DockPanel.Dock="Right" Style="{StaticResource IconButton}" Content="&#xE713;" ToolTip="Settings (Ctrl+,)" Click="SettingsClicked" />
-                    <Button DockPanel.Dock="Right" Style="{StaticResource IconButton}" Content="&#xE8F1;" ToolTip="Snippets Manager" Click="ManagerClicked" />
+                               VerticalAlignment="Center" Foreground="{DynamicResource PopupMuted}" Margin="2,0,10,0" />
+                    <Button DockPanel.Dock="Right" Style="{StaticResource PopupIconButton}" Content="&#xE713;" ToolTip="Settings (Ctrl+,)" Click="SettingsClicked" />
+                    <Button DockPanel.Dock="Right" Style="{StaticResource PopupIconButton}" Content="&#xE8F1;" ToolTip="Snippets Manager" Click="ManagerClicked" />
                     <Grid>
                         <TextBox x:Name="Search" BorderThickness="0" FontSize="16" Padding="0" Background="Transparent"
+                                 Foreground="{DynamicResource PopupForeground}" CaretBrush="{DynamicResource PopupForeground}"
+                                 AutomationProperties.Name="Search snippets and clipboard history"
                                  TextChanged="SearchChanged" PreviewKeyDown="SearchKeyDown" />
                         <TextBlock x:Name="Placeholder" Text="Search snippets and clipboard history" FontSize="16"
-                                   Foreground="#A0A0A8" IsHitTestVisible="False" VerticalAlignment="Center" />
+                                   Foreground="{DynamicResource PopupMuted}" IsHitTestVisible="False" VerticalAlignment="Center" />
                     </Grid>
                 </DockPanel>
             </Border>
@@ -124,19 +149,29 @@
                      SelectionChanged="ResultsSelectionChanged" MouseDoubleClick="ResultsDoubleClick"
                      PreviewMouseRightButtonDown="ResultsRightClick" ScrollViewer.ScrollChanged="ResultsScrolled" />
 
-            <Border Grid.Row="1" Grid.Column="1" Background="{StaticResource Hairline}" />
+            <TextBlock x:Name="ResultsStatus" Grid.Row="1" Margin="12"
+                       TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center"
+                       Foreground="{DynamicResource PopupMuted}" Visibility="Collapsed"
+                       IsHitTestVisible="False" AutomationProperties.LiveSetting="Polite" />
+
+            <Border Grid.Row="1" Grid.Column="1" Background="{DynamicResource PopupDivider}" />
 
             <DockPanel Grid.Row="1" Grid.Column="2" Margin="14,10,12,10">
                 <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <Button x:Name="PinButton" Style="{StaticResource IconButton}" Content="&#xE718;" ToolTip="Pin" Click="PinClicked" />
-                        <Button x:Name="StarButton" Style="{StaticResource IconButton}" Content="&#xE734;" ToolTip="Save as snippet" Click="StarClicked" />
-                        <Button x:Name="DeleteButton" Style="{StaticResource IconButton}" Content="&#xE74D;" ToolTip="Delete" Click="DeleteClicked" />
+                        <Button x:Name="PinButton" Style="{StaticResource PopupIconButton}" Content="&#xE718;" ToolTip="Pin" Click="PinClicked" />
+                        <Button x:Name="StarButton" Style="{StaticResource PopupIconButton}" Content="&#xE734;" ToolTip="Save as snippet" Click="StarClicked" />
+                        <Button x:Name="DeleteButton" Style="{StaticResource PopupIconButton}" Content="&#xE74D;" ToolTip="Delete" Click="DeleteClicked" />
                     </StackPanel>
-                    <TextBlock x:Name="Meta" Foreground="{StaticResource InkSoft}" FontSize="11" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="Meta" Foreground="{DynamicResource PopupMuted}" FontSize="11" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                 </DockPanel>
                 <Grid x:Name="PreviewHost" />
             </DockPanel>
+            <Border Grid.Row="2" Grid.ColumnSpan="3" BorderBrush="{DynamicResource PopupDivider}"
+                    BorderThickness="0,1,0,0" Padding="8,5">
+                <TextBlock x:Name="Shortcuts" TextAlignment="Center" TextWrapping="Wrap" FontSize="11"
+                           Foreground="{DynamicResource PopupMuted}" />
+            </Border>
         </Grid>
     </Border>
 </Window>

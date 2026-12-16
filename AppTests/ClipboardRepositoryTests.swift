@@ -1,3 +1,4 @@
+import GRDB
 import XCTest
 @testable import AppCore
 
@@ -14,6 +15,47 @@ final class ClipboardRepositoryTests: XCTestCase {
                  imageWidth: nil, imageHeight: nil, previewText: text,
                  sourceApp: nil, createdAt: createdAt, pinned: pinned,
                  contentHash: hash, lastUsedAt: nil)
+    }
+
+    func testExplicitClearProtectsPinsAndRollsBackOnArchiveFailure() throws {
+        let repo = try makeRepo()
+        _ = try repo.insertIfNew(textItem("private", createdAt: Date(), hash: "a"))
+        _ = try repo.insertIfNew(textItem("pin", createdAt: Date(), pinned: true, hash: "b"))
+        XCTAssertEqual(try repo.usage().bytes, 10)
+        XCTAssertThrowsError(try repo.clearHistory { _ in throw CocoaError(.fileWriteNoPermission) })
+        XCTAssertEqual(try repo.usage().count, 2)
+        var archived = [String]()
+        try repo.clearHistory { archived.append($0.contentHash) }
+        XCTAssertEqual(archived, ["a"])
+        XCTAssertEqual(try repo.recent().map(\.contentHash), ["b"])
+    }
+
+    func testSourceMarkerCanOnlyAddExclusions() {
+        let ignored: Set<String> = ["secret"]
+        XCTAssertTrue(ClipboardMonitor.excludedSource(foreground: "secret", declared: "editor", ignored: ignored))
+        XCTAssertTrue(ClipboardMonitor.excludedSource(foreground: "editor", declared: "secret", ignored: ignored))
+        XCTAssertFalse(ClipboardMonitor.excludedSource(foreground: "editor", declared: nil, ignored: ignored))
+    }
+
+    func testSearchOldestLongClipAndNewestTranslationSourceWithTenThousandItems() async throws {
+        let database = try AppDatabase(inMemory: true)
+        let repo = ClipboardRepository(database: database)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        try await database.dbQueue.write { db in
+            for index in 0..<10_000 {
+                let preview = "clip \(index)"
+                let text = index == 0 ? String(repeating: "x", count: 4096) + "Őrség" : preview
+                var clip = ClipItem(id: nil, kind: .text, textContent: text,
+                                    previewText: preview, createdAt: start.addingTimeInterval(Double(index)),
+                                    pinned: (1...500).contains(index), contentHash: "h\(index)")
+                try clip.insert(db)
+            }
+        }
+        let page = try await repo.popupPage(query: "őrség", after: nil, limit: 50, inlineBytes: 3072)
+        XCTAssertEqual(page.items.map(\.contentHash), ["h0"])
+        XCTAssertNil(page.items.first?.textContent)
+        XCTAssertFalse(page.hasMore)
+        XCTAssertEqual(try repo.newestText()?.textContent, "clip 9999")
     }
 
     func testRecentOrdersByLastUsedThenCreated() throws {
@@ -128,9 +170,9 @@ final class ClipboardRepositoryTests: XCTestCase {
         try repo.delete(id: try XCTUnwrap(insertedImage.id))
         XCTAssertFalse(FileManager.default.fileExists(atPath: imagePath), "delete(id:) should remove the PNG")
 
-        let cleared = try repo.clearAll()
-        XCTAssertEqual(cleared.count, 1)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: rtfPath), "clearAll should remove the RTF")
+        try repo.clearHistory(archive: nil)
+        XCTAssertTrue(try repo.recent().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rtfPath), "clearHistory should remove the RTF")
     }
 
     func testSetRichTextPathUpdatesExistingRow() throws {

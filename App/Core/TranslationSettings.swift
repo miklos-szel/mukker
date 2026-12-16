@@ -203,6 +203,14 @@ final class TranslationSettings: ObservableObject {
         didSet { defaults.set(backend.rawValue, forKey: K.backend) }
     }
 
+    func hasAcknowledgedProvider(_ backend: TranslationBackend) -> Bool {
+        defaults.bool(forKey: "translationProviderAcknowledged.\(backend.rawValue)")
+    }
+
+    func acknowledgeProvider(_ backend: TranslationBackend) {
+        defaults.set(true, forKey: "translationProviderAcknowledged.\(backend.rawValue)")
+    }
+
     // Path and model are kept per backend, so switching the picker back and
     // forth never loses what was typed for the other one.
 

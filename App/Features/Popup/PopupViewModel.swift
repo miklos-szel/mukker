@@ -21,12 +21,12 @@ enum PopupResult: Identifiable, Equatable {
 @MainActor
 final class PopupViewModel: ObservableObject {
     @Published var query: String = "" {
-        didSet { visibleClipCount = clipPageSize; if !isBatchingChanges { refreshResults() } }
+        didSet { if query != oldValue, !isBatchingChanges { refreshResults() } }
     }
 
     /// nil = top level (collections + history); set = drilled into a collection
     @Published var currentCollection: SnippetCollection? {
-        didSet { visibleClipCount = clipPageSize; if !isBatchingChanges { refreshResults() } }
+        didSet { if currentCollection != oldValue, !isBatchingChanges { refreshResults() } }
     }
 
     /// Set while several of the properties above change together (`reset`,
@@ -34,13 +34,11 @@ final class PopupViewModel: ObservableObject {
     /// refreshes once at the end.
     private var isBatchingChanges = false
 
-    /// History is shown in pages: only `visibleClipCount` clip rows render at a
-    /// time (lazy-loaded as the user scrolls/arrows down). Search still filters
-    /// the full cache — `clipResults` is just a window over the matches.
     private let clipPageSize = 50
-    private var visibleClipCount = 50
-    /// Full set of clip matches for the current query (for paging + counts).
-    private var allClipMatches: [PopupResult] = []
+    private var clipPageTask: Task<Void, Never>?
+    @Published private(set) var isLoadingClips = false
+    @Published private(set) var clipLoadFailed = false
+    private(set) var hasMoreClips = false
 
     @Published private(set) var results: [PopupResult] = []
     /// Pre-split sections so the list view doesn't re-filter `results` on every render.
@@ -66,7 +64,11 @@ final class PopupViewModel: ObservableObject {
     /// view model nobody tells about visibility behaves as it always has.
     var isPanelVisible = true {
         didSet {
-            if isPanelVisible, !oldValue, needsRefreshOnShow { scheduleCacheRefresh() }
+            if !isPanelVisible {
+                cancelClipPage()
+            } else if !oldValue, needsRefreshOnShow {
+                scheduleCacheRefresh()
+            }
         }
     }
     private var needsRefreshOnShow = false
@@ -94,9 +96,11 @@ final class PopupViewModel: ObservableObject {
 
     private var cancellables: Set<AnyCancellable> = []
 
-    init(snippetCache: SnippetCache = .shared,
-         clipboardCache: ClipboardCache = .shared,
+    init(snippetCache: SnippetCache? = nil,
+         clipboardCache: ClipboardCache? = nil,
          snippetRepository: SnippetRepository = SnippetRepository()) {
+        let snippetCache = snippetCache ?? .shared
+        let clipboardCache = clipboardCache ?? .shared
         self.snippetCache = snippetCache
         self.clipboardCache = clipboardCache
         self.snippetRepo = snippetRepository
@@ -116,6 +120,7 @@ final class PopupViewModel: ObservableObject {
             needsRefreshOnShow = true
             return
         }
+        cancelClipPage()
         scheduleCacheRefresh()
     }
 
@@ -125,8 +130,12 @@ final class PopupViewModel: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.cacheRefreshQueued = false
+            guard self.isPanelVisible else {
+                self.needsRefreshOnShow = true
+                return
+            }
             self.needsRefreshOnShow = false
-            self.refreshResults()
+            self.refreshResults(keepingClipCount: self.clipResults.count)
         }
     }
 
@@ -136,7 +145,6 @@ final class PopupViewModel: ObservableObject {
     func reset() {
         isBatchingChanges = true
         selectedId = nil            // clear before refresh so no stale row is preserved
-        visibleClipCount = clipPageSize
         currentCollection = nil
         query = ""
         isBatchingChanges = false
@@ -154,58 +162,99 @@ final class PopupViewModel: ObservableObject {
     }
 
     func refreshResults() {
-        let previousSelection = selectedId
-        let previousIndex = selectedIndex
-        var rows: [PopupResult] = []
+        refreshResults(keepingClipCount: clipPageSize)
+    }
 
-        // ── Snippets / collections section ─────────────────────────
+    private func refreshResults(keepingClipCount count: Int) {
+        cancelClipPage()
+        clipLoadFailed = false
+        let previousSelection = selectedId
+        let snippetRows: [PopupResult]
         if query.isEmpty {
-            if let col = currentCollection {
-                // Inside a collection, empty query → list its snippets
-                for snip in snippetCache.snippets(in: col.id) {
-                    rows.append(.snippet(snip))
-                }
+            if let collection = currentCollection {
+                snippetRows = snippetCache.snippets(in: collection.id).map(PopupResult.snippet)
             } else {
-                // Top level, empty query → list all collections
-                for col in snippetCache.collections {
-                    rows.append(.collection(col))
-                }
+                snippetRows = snippetCache.collections.map(PopupResult.collection)
             }
         } else {
-            // With query → match snippet names (scoped to collection if drilled in)
-            let scope = currentCollection?.id
-            for snip in snippetCache.filterByName(query, in: scope) {
-                rows.append(.snippet(snip))
-            }
+            snippetRows = snippetCache.filterByName(query, in: currentCollection?.id).map(PopupResult.snippet)
         }
 
-        let snippetRows = rows
+        let limit = max(count, clipPageSize)
+        if query.isEmpty {
+            let recent = clipboardCache.items
+            let rows = recent.prefix(limit).map(PopupResult.clip)
+            hasMoreClips = recent.count > rows.count || clipboardCache.mayHaveOlderItems
+            applyResults(snippets: snippetRows, clips: rows)
+            if rows.count < limit, hasMoreClips {
+                requestClipPage(limit: limit - rows.count, restoring: previousSelection)
+            }
+        } else {
+            // Publish matching snippets immediately. Rows from an earlier
+            // query must be out of the list before accepting another action.
+            hasMoreClips = false
+            applyResults(snippets: snippetRows, clips: [])
+            requestClipPage(limit: limit, restoring: previousSelection, debounce: true)
+        }
+    }
 
-        // ── Clipboard history section ──────────────────────────────
-        // Filter runs over the whole cache so search hits every item; only the
-        // first `visibleClipCount` matches are shown (the rest lazy-load).
-        let clipMatches = clipboardCache.filter(query).map { PopupResult.clip($0) }
-        allClipMatches = clipMatches
-        let clipRows = Array(clipMatches.prefix(visibleClipCount))
-        rows.append(contentsOf: clipRows)
-
-        results = rows
-        snippetResults = snippetRows
-        clipResults = clipRows
-
-        // Maintain a valid selection
-        if let sel = selectedId, results.contains(where: { $0.id == sel }) {
-            // keep — but the item itself may have changed (e.g. its text was
-            // rewritten by fast-append), so re-resolve the preview if so.
+    private func applyResults(snippets: [PopupResult], clips: [PopupResult], preferredSelection: String? = nil) {
+        let previousSelection = selectedId
+        let previousIndex = selectedIndex
+        snippetResults = snippets
+        clipResults = clips
+        results = snippets + clips
+        if let preferredSelection, results.contains(where: { $0.id == preferredSelection }) {
+            selectedId = preferredSelection
+        } else if let selectedId, results.contains(where: { $0.id == selectedId }) {
             updateSelectedPreview()
         } else {
             selectedId = results.first?.id
         }
-        // Scroll only when the selected row is a different row or moved: an
-        // unconditional bump animated a scroll on every keystroke.
         if selectedId != previousSelection || selectedIndex != previousIndex {
             scrollTick &+= 1
         }
+    }
+
+    private func cancelClipPage() {
+        clipPageTask?.cancel()
+        clipPageTask = nil
+        isLoadingClips = false
+    }
+
+    private func requestClipPage(limit: Int, restoring preferredSelection: String? = nil, debounce: Bool = false) {
+        guard isPanelVisible, clipPageTask == nil else { return }
+        let query = self.query
+        let selection = selectedId
+        let cache = clipboardCache
+        let after: Int64?
+        if case .clip(let last)? = clipResults.last { after = last.id } else { after = nil }
+        isLoadingClips = true
+        clipLoadFailed = false
+        clipPageTask = Task { [weak self] in
+            do {
+                if debounce { try await Task.sleep(for: .milliseconds(120)) }
+                let page = try await cache.popupPage(query: query, after: after, limit: limit)
+                try Task.checkCancellation()
+                guard let self else { return }
+                self.clipPageTask = nil
+                self.hasMoreClips = page.hasMore
+                self.applyResults(snippets: self.snippetResults,
+                                  clips: self.clipResults + page.items.map(PopupResult.clip),
+                                  preferredSelection: self.selectedId == selection ? preferredSelection : nil)
+                self.isLoadingClips = false
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.clipPageTask = nil
+                self.clipLoadFailed = true
+                self.isLoadingClips = false
+                Log.clipboard.error("Popup history read failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func waitForClipPage() async {
+        await clipPageTask?.value
     }
 
     private var selectedIndex: Int? {
@@ -258,33 +307,35 @@ final class PopupViewModel: ObservableObject {
 
     func moveSelection(by delta: Int) {
         guard !results.isEmpty else { return }
-        let ids = results.map(\.id)
-        if let sel = selectedId, let idx = ids.firstIndex(of: sel) {
-            let next = max(0, min(ids.count - 1, idx + delta))
-            selectedId = ids[next]
-            // Pull in the next page when arrowing onto the last clip row.
-            if ids[next] == clipResults.last?.id { loadMoreClips() }
-        } else {
-            selectedId = ids.first
-        }
+        let next = selectedIndex.map { max(0, min(results.count - 1, $0 + delta)) } ?? 0
+        selectedId = results[next].id
+        if delta > 0, selectedId == clipResults.last?.id { loadMoreClips() }
         scrollTick &+= 1
     }
 
-    /// True when more cached clip matches exist beyond the current window.
-    var hasMoreClips: Bool { clipResults.count < allClipMatches.count }
-
-    /// Grows the visible history window by one page.
     func loadMoreClips() {
-        guard hasMoreClips else { return }
-        visibleClipCount += clipPageSize
-        refreshResults()
+        guard hasMoreClips, clipPageTask == nil, !clipLoadFailed else { return }
+        if query.isEmpty, clipResults.count < clipboardCache.items.count {
+            let recent = clipboardCache.items
+            let count = min(clipResults.count + clipPageSize, recent.count)
+            hasMoreClips = count < recent.count || clipboardCache.mayHaveOlderItems
+            applyResults(snippets: snippetResults, clips: recent.prefix(count).map(PopupResult.clip))
+        } else {
+            requestClipPage(limit: clipPageSize)
+        }
     }
 
-    /// Called as a clip row scrolls into view; loads the next page when the last
-    /// visible row appears. Deferred so we don't mutate state mid view-update.
+    func retryClipPage() {
+        requestClipPage(limit: clipPageSize)
+    }
+
+    /// The last row enters view before scrolling reaches the end of the page.
     func onClipRowAppear(_ result: PopupResult) {
         guard result.id == clipResults.last?.id, hasMoreClips else { return }
-        Task { @MainActor in self.loadMoreClips() }
+        Task { [weak self] in
+            guard let self, result.id == self.clipResults.last?.id else { return }
+            self.loadMoreClips()
+        }
     }
 
     var selectedResult: PopupResult? {
@@ -304,8 +355,9 @@ final class PopupViewModel: ObservableObject {
     /// Exits the current collection (back to top level). Returns true if drill-out happened.
     @discardableResult
     func exitCollection() -> Bool {
-        guard currentCollection != nil else { return false }
+        guard let collection = currentCollection else { return false }
         currentCollection = nil
+        select(.collection(collection))
         return true
     }
 
@@ -360,10 +412,11 @@ final class PopupViewModel: ObservableObject {
 
     /// The item with its full text restored when the cache stripped it (text
     /// or file-list items over the inline threshold); other items pass through.
-    private func resolvedForPaste(_ item: ClipItem) -> ClipItem {
+    private func resolvedForPaste(_ item: ClipItem) -> ClipItem? {
         guard (item.kind == .text || item.kind == .file), item.textContent == nil else { return item }
+        guard let text = clipboardCache.fullText(for: item) else { return nil }
         var copy = item
-        copy.textContent = clipboardCache.fullText(for: item) ?? ""
+        copy.textContent = text
         return copy
     }
 
@@ -374,8 +427,15 @@ final class PopupViewModel: ObservableObject {
         if confirmSelection() { onRequestClose?() }
     }
 
-    /// A specific row was activated (double-click).
+    /// Selects a currently displayed row and ignores events from removed rows.
+    func select(_ result: PopupResult) {
+        guard results.contains(where: { $0.id == result.id }) else { return }
+        selectedId = result.id
+    }
+
+    /// A specific row was activated by double-click or VoiceOver.
     func activate(_ result: PopupResult) {
+        guard results.contains(where: { $0.id == result.id }) else { return }
         selectedId = result.id
         if confirmSelection() { onRequestClose?() }
     }
@@ -407,7 +467,8 @@ final class PopupViewModel: ObservableObject {
             Paster.shared.pasteText(snip.content, autoPaste: false)
             onRequestClose?()
         case .clip(let item):
-            Paster.shared.paste(resolvedForPaste(item), autoPaste: false)
+            guard let item = resolvedForPaste(item) else { return }
+            Paster.shared.paste(item, autoPaste: false)
             onRequestClose?()
         }
     }
@@ -426,9 +487,8 @@ final class PopupViewModel: ObservableObject {
         case .clip(let item):
             // Route through `Paster.paste(..., plainText: true)` so plain-text
             // pasting still calls `suppressNextChange()` and honors `moveToTopOnUse`.
-            Paster.shared.paste(resolvedForPaste(item),
-                                autoPaste: autoPaste,
-                                plainText: item.kind == .text)
+            guard let item = resolvedForPaste(item) else { return }
+            Paster.shared.paste(item, autoPaste: autoPaste, plainText: item.kind == .text)
             onRequestClose?()
         }
     }
@@ -446,7 +506,8 @@ final class PopupViewModel: ObservableObject {
             Paster.shared.pasteText(snip.content, autoPaste: autoPaste)
             return true
         case .clip(let item):
-            Paster.shared.paste(resolvedForPaste(item), autoPaste: autoPaste)
+            guard let item = resolvedForPaste(item) else { return false }
+            Paster.shared.paste(item, autoPaste: autoPaste)
             return true
         }
     }

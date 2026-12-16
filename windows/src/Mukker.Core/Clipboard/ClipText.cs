@@ -110,8 +110,18 @@ public static class ForeverHistoryArchive
             if (it.Kind != ClipKind.Text || it.TextContent is null) continue;
             Directory.CreateDirectory(directory);
             var path = Path.Combine(directory, FileName(it));
-            if (File.Exists(path)) continue;
-            File.WriteAllText(path, it.TextContent, new UTF8Encoding(false));
+            if (File.Exists(path))
+            {
+                if (File.ReadAllText(path) != it.TextContent) throw new IOException("An archive file has different content.");
+                continue;
+            }
+            var temp = Path.Combine(directory, Path.GetRandomFileName());
+            try
+            {
+                File.WriteAllText(temp, it.TextContent, new UTF8Encoding(false));
+                File.Move(temp, path);
+            }
+            finally { File.Delete(temp); }
             n++;
         }
         return n;

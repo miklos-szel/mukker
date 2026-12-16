@@ -6,130 +6,194 @@ import Foundation
 final class Paster {
     static let shared = Paster()
 
-    /// Paste a clip item. Falls back to copy-only if Accessibility is not trusted.
-    /// Pass `plainText: true` (⌘⇧V) to strip formatting while still suppressing
-    /// re-capture and honouring `moveToTopOnUse`.
+    enum Result: Equatable {
+        case sent
+        case copied
+        case focusChanged
+        case clipboardChanged
+        case pasteFailed
+        case copyFailed
+
+        var notice: String? {
+            switch self {
+            case .sent: return nil
+            case .copied: return "Copied to clipboard."
+            case .focusChanged: return "Focus changed. Copied to clipboard."
+            case .clipboardChanged: return "Clipboard changed. Paste skipped."
+            case .pasteFailed: return "Paste unavailable. Copied to clipboard."
+            case .copyFailed: return "Couldn’t copy to the clipboard."
+            }
+        }
+
+        nonisolated static func validate(expectedChangeCount: Int, actualChangeCount: Int,
+                                         focusMatches: Bool) -> Result? {
+            if actualChangeCount != expectedChangeCount { return .clipboardChanged }
+            if !focusMatches { return .focusChanged }
+            return nil
+        }
+    }
+
+    @MainActor private var noticePanel: NSPanel?
+
+    /// Copy an existing history item or paste it into the target captured at popup open.
     @MainActor
     func paste(_ item: ClipItem, autoPaste: Bool = true, plainText: Bool = false) {
-        guard writeToPasteboard(item, plainText: plainText) else {
-            Log.paste.notice("Skipping paste; item payload is unavailable")
+        let target = ActiveAppTracker.shared.pasteTarget
+        guard let changeCount = writeToPasteboard(item, plainText: plainText) else {
+            showNotice(.copyFailed)
             return
         }
-        // The item is already in history; don't let the monitor's next poll record
-        // our own write as a fresh copy. Must come *after* the write: it snapshots the
-        // pasteboard's current change count, and on the main thread no poll can run
-        // in between. `moveToTopIfNeeded` does the bump the monitor would have done.
-        // Snippet pastes (`pasteText`) deliberately still land in history.
-        ClipboardMonitor.shared.suppressNextChange()
+        // The item already exists in history. Suppress this specific write.
+        if NSPasteboard.general.changeCount == changeCount {
+            ClipboardMonitor.shared.suppressNextChange()
+        }
         moveToTopIfNeeded(item)
-        guard autoPaste else { return }
-        guard PermissionsService.shared.hasAccessibilityPermission else {
-            Log.paste.notice("Skipping auto-paste; accessibility not trusted")
-            return
+        deliver(changeCount: changeCount, target: target, autoPaste: autoPaste, reactivate: true) {
+            self.showNotice($0)
         }
-        reactivateAndSendCommandV()
     }
 
     /// Bumps the item to the top of history when the corresponding setting is on.
     @MainActor
     private func moveToTopIfNeeded(_ item: ClipItem) {
         guard ClipboardSettings.shared.moveToTopOnUse, let id = item.id else { return }
-        do {
-            try ClipboardRepository().bumpLastUsed(id: id)
-            ClipboardCache.shared.bumpLastUsed(id: id)
-        } catch {
-            Log.paste.error("Failed to bump lastUsedAt for id=\(id): \(error.localizedDescription)")
+        let usedAt = Date()
+        ClipboardWriter.queue.async {
+            do {
+                let repository = ClipboardRepository()
+                try repository.bumpLastUsed(id: id, at: usedAt)
+                if let updated = try repository.fetchOne(id: id) {
+                    ClipboardWriter.publish { ClipboardCache.shared.upsert(updated) }
+                }
+            } catch {
+                Log.paste.error("Failed to bump lastUsedAt for id=\(id): \(error.localizedDescription)")
+            }
         }
     }
 
-    /// Paste a snippet or dictated text. Set `reactivate: false` when the user
-    /// is already focused in the target app (e.g. dictation overlay never took focus).
+    /// Snippets deliberately land in history.
     @MainActor
-    func pasteText(_ text: String, autoPaste: Bool = true, reactivate: Bool = true) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        guard autoPaste else { return }
-        guard PermissionsService.shared.hasAccessibilityPermission else { return }
-        if reactivate {
-            reactivateAndSendCommandV()
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                self.sendCommandV()
-            }
+    func pasteText(_ text: String, autoPaste: Bool = true) {
+        pasteText(text, target: ActiveAppTracker.shared.pasteTarget, autoPaste: autoPaste, reactivate: true) {
+            self.showNotice($0)
         }
     }
 
-    /// Brings the previously active app back and sends it ⌘V.
+    /// Dictation uses the destination recorded at the start of the utterance.
     @MainActor
-    private func reactivateAndSendCommandV() {
-        ActiveAppTracker.shared.reactivate()
-        // Give the app a moment to come forward before sending keystrokes.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            self.sendCommandV()
-        }
+    func pasteDictation(_ text: String, target: ActiveAppTracker.PasteTarget?, completion: @escaping (Result) -> Void) {
+        pasteText(text, target: target, autoPaste: true, reactivate: false, completion: completion)
     }
 
-    @discardableResult
-    private func writeToPasteboard(_ item: ClipItem, plainText: Bool) -> Bool {
-        let pb = NSPasteboard.general
-        switch item.kind {
-        case .text:
-            let rtfData: Data? = plainText ? nil : item.richTextPath.flatMap {
-                try? Data(contentsOf: URL(fileURLWithPath: $0))
-            }
-            guard rtfData != nil || item.textContent != nil else { return false }
-            pb.clearContents()
-            // Rich items write RTF (for formatting-aware apps) plus a plain fallback.
-            if let rtf = rtfData {
-                pb.setData(rtf, forType: .rtf)
-            }
-            if let txt = item.textContent {
-                pb.setString(txt, forType: .string)
-            }
-            return true
-        case .image:
-            guard let path = item.imagePath,
-                  let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return false }
-            pb.clearContents()
-            pb.setData(data, forType: .png)
-            if let image = NSImage(data: data),
-               let tiff = image.tiffRepresentation {
-                pb.setData(tiff, forType: .tiff)
-            }
-            return true
-        case .file:
-            guard let joined = item.textContent else { return false }
-            let urls = joined
-                .split(separator: "\n")
-                .map { URL(fileURLWithPath: String($0)) as NSURL }
-            guard !urls.isEmpty else { return false }
-            pb.clearContents()
-            pb.writeObjects(urls)
-            return true
-        }
-    }
-
-    private func sendCommandV() {
-        let src = CGEventSource(stateID: .combinedSessionState)
-        let vKeyCode: CGKeyCode = CGKeyCode(kVK_ANSI_V)
-
-        guard let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Command), keyDown: true),
-              let vDown = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: true),
-              let vUp = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: false),
-              let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Command), keyDown: false)
-        else {
-            Log.paste.error("Failed to create CGEvents for paste")
+    @MainActor
+    private func pasteText(_ text: String, target: ActiveAppTracker.PasteTarget?, autoPaste: Bool,
+                           reactivate: Bool, completion: @escaping (Result) -> Void) {
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        guard let changeCount = write([item]) else {
+            completion(.copyFailed)
             return
         }
-        cmdDown.flags = .maskCommand
+        deliver(changeCount: changeCount, target: target, autoPaste: autoPaste,
+                reactivate: reactivate, completion: completion)
+    }
+
+    @MainActor
+    private func deliver(changeCount: Int, target: ActiveAppTracker.PasteTarget?, autoPaste: Bool,
+                         reactivate: Bool, completion: @escaping (Result) -> Void) {
+        guard autoPaste else { completion(.copied); return }
+        guard PermissionsService.shared.hasAccessibilityPermission else { completion(.pasteFailed); return }
+        guard let target else { completion(.focusChanged); return }
+        if reactivate { target.reactivateIfSafe() }
+        // Let the popup relinquish keyboard focus before checking the destination.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (reactivate ? 0.08 : 0.04)) {
+            self.sendCommandV(to: target, changeCount: changeCount, completion: completion)
+        }
+    }
+
+    private func writeToPasteboard(_ item: ClipItem, plainText: Bool) -> Int? {
+        let object = NSPasteboardItem()
+        switch item.kind {
+        case .text:
+            let rtf = plainText ? nil : item.richTextPath.flatMap {
+                try? Data(contentsOf: URL(fileURLWithPath: $0))
+            }
+            let wroteRTF = rtf.map { object.setData($0, forType: .rtf) } ?? false
+            let wroteText = item.textContent.map { object.setString($0, forType: .string) } ?? false
+            guard wroteRTF || wroteText else { return nil }
+        case .image:
+            guard let path = item.imagePath, let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                  object.setData(data, forType: .png) else { return nil }
+            if let tiff = NSImage(data: data)?.tiffRepresentation {
+                object.setData(tiff, forType: .tiff)
+            }
+        case .file:
+            let urls = (item.textContent ?? "").split(separator: "\n").map {
+                URL(fileURLWithPath: String($0)) as NSURL
+            }
+            guard !urls.isEmpty else { return nil }
+            return write(urls)
+        }
+        return write([object])
+    }
+
+    private func write(_ objects: [NSPasteboardWriting]) -> Int? {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        guard pasteboard.writeObjects(objects) else { return nil }
+        return pasteboard.changeCount
+    }
+
+    @MainActor
+    private func sendCommandV(to target: ActiveAppTracker.PasteTarget, changeCount: Int,
+                              completion: (Result) -> Void) {
+        let src = CGEventSource(stateID: .combinedSessionState)
+        let vKeyCode = CGKeyCode(kVK_ANSI_V)
+        guard let vDown = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: true),
+              let vUp = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: false),
+              CGPreflightPostEventAccess() else {
+            completion(.pasteFailed)
+            return
+        }
         vDown.flags = .maskCommand
         vUp.flags = .maskCommand
 
-        let tap: CGEventTapLocation = .cghidEventTap
-        cmdDown.post(tap: tap)
-        vDown.post(tap: tap)
-        vUp.post(tap: tap)
-        cmdUp.post(tap: tap)
+        let pid = target.focusedPID
+        if let result = Result.validate(expectedChangeCount: changeCount,
+                                        actualChangeCount: NSPasteboard.general.changeCount,
+                                        focusMatches: pid != nil) {
+            completion(result)
+            return
+        }
+        guard let pid else { return }
+        vDown.postToPid(pid)
+        vUp.postToPid(pid)
+        completion(.sent)
+    }
+
+    @MainActor
+    private func showNotice(_ result: Result) {
+        guard let message = result.notice, let screen = NSScreen.main else { return }
+        noticePanel?.orderOut(nil)
+        let label = NSTextField(labelWithString: message)
+        label.alignment = .center
+        let size = NSSize(width: label.intrinsicContentSize.width + 32, height: 34)
+        let frame = NSRect(x: screen.visibleFrame.midX - size.width / 2,
+                           y: screen.visibleFrame.minY + 40, width: size.width, height: size.height)
+        let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        label.frame = NSRect(x: 0, y: 8, width: size.width, height: 18)
+        panel.contentView?.addSubview(label)
+        noticePanel = panel
+        panel.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self, weak panel] in
+            guard let self, self.noticePanel === panel else { return }
+            panel?.orderOut(nil)
+            self.noticePanel = nil
+        }
     }
 }

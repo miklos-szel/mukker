@@ -29,6 +29,27 @@ public sealed class StorageTests : IDisposable
     };
 
     [Fact]
+    public void ExplicitClearArchivesOnlyOnRequestAndPreservesPins()
+    {
+        var t = DateTime.Now;
+        var (pinned, _) = _repo.InsertOrTouch(Text("pin", t), false);
+        _repo.SetPinned(pinned.Id, true);
+        _repo.InsertOrTouch(Text("one", t), false);
+        var dir = Path.Combine(_dir, "archive");
+        Assert.Equal((2, 6L), _repo.Usage());
+        _repo.ClearUnpinned();
+        Assert.False(Directory.Exists(dir));
+        _repo.InsertOrTouch(Text("two", t), false);
+        var invalid = Path.Combine(_dir, "file");
+        File.WriteAllText(invalid, "existing");
+        Assert.ThrowsAny<IOException>(() => _repo.ClearUnpinned(invalid));
+        Assert.Equal(2, _repo.Count());
+        _repo.ClearUnpinned(dir);
+        Assert.Equal("two", File.ReadAllText(Assert.Single(Directory.GetFiles(dir))));
+        Assert.Equal(pinned.Id, Assert.Single(_repo.Page(0, 10)).Id);
+    }
+
+    [Fact]
     public void MigrationsApplyInOrder()
     {
         Assert.Equal(new[] { "v1", "v2_lastUsed", "v3_richText", "v4_orderIndex" }, _db.AppliedMigrations());

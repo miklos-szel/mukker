@@ -16,6 +16,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) var menuBar: MenuBarController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Hosted unit tests use isolated repositories. Never start the live
+        // clipboard monitor, pruning, hotkeys or other services in their host.
+#if DEBUG
+        if NSClassFromString("XCTestCase") != nil || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+#endif
         installMainMenu()
         // Ensure DB is created early, then pre-warm the caches so the popup opens
         // instantly (zero DB hits per popup after launch).
@@ -235,6 +240,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Release the power assertion promptly on a clean quit. (It is also
     /// self-expiring, so an unclean exit drains within the assertion timeout.)
     func applicationWillTerminate(_ notification: Notification) {
+        guard menuBar != nil else { return }
+        ClipboardMonitor.shared.stop()
+        // Finish queued writes and archive exports before the process exits.
+        ClipboardWriter.queue.sync {}
         KeepAwakeService.shared.deactivate()
         // Totals are otherwise only written once a minute.
         BandwidthService.shared.flush()

@@ -19,11 +19,12 @@ struct PreviewPane: View {
                     clipPreview(item)
                 }
             } else {
-                emptyState("Nothing selected")
+                Color.clear
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(PopupPalette.preview)
+        .foregroundStyle(PopupPalette.primaryText)
     }
 
     @ViewBuilder
@@ -123,7 +124,7 @@ struct PreviewPane: View {
         } label: {
             Image(systemName: isFlashing ? "star.fill" : "star")
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(PopupTheme.star)
+                .foregroundStyle(PopupPalette.star)
                 .padding(6)
                 .background(.thinMaterial, in: Circle())
         }
@@ -282,7 +283,7 @@ struct PreviewPane: View {
                 if let kw = snip.keyword, !kw.isEmpty {
                     Text(kw)
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(PopupPalette.accent)
                         .lineLimit(1)
                 }
                 Spacer()
@@ -299,17 +300,18 @@ struct PreviewPane: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: 56, height: 56)
-                .foregroundStyle(PopupTheme.star)
+                .foregroundStyle(PopupPalette.star)
+                .accessibilityHidden(true)
             Text(col.name)
                 .font(.title2)
                 .fontWeight(.semibold)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 16)
             Text("\(snippets.count) snippet\(snippets.count == 1 ? "" : "s")")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(PopupPalette.secondaryText)
             Text("Press Enter or → to open")
                 .font(.caption)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(PopupPalette.secondaryText)
             Spacer()
         }
         .padding(.top, 40)
@@ -322,7 +324,7 @@ struct PreviewPane: View {
             Text("Copied \(dateLine(item.createdAt))")
         }
         .font(.system(size: 11))
-        .foregroundStyle(PopupTheme.footerText)
+        .foregroundStyle(PopupPalette.secondaryText)
         .frame(maxWidth: .infinity, alignment: .center)
         .padding(.horizontal)
         .padding(.bottom, 8)
@@ -368,7 +370,7 @@ struct PreviewPane: View {
     private func emptyState(_ text: String) -> some View {
         VStack {
             Spacer()
-            Text(text).foregroundStyle(.secondary)
+            Text(text).foregroundStyle(PopupPalette.secondaryText)
             Spacer()
         }
     }

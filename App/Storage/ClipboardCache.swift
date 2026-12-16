@@ -15,6 +15,7 @@ final class ClipboardCache: ObservableObject {
 
     /// Maximum number of items kept resident.
     let maxResident: Int = 500
+    private(set) var mayHaveOlderItems = false
 
     @Published private(set) var items: [ClipItem] = [] {
         didSet { searchKeys = nil }
@@ -48,11 +49,16 @@ final class ClipboardCache: ObservableObject {
 
     func loadAll() {
         do {
-            let recent = try repo.recent(limit: maxResident)
-            self.items = recent.map { stripLargeText($0) }
+            let recent = try repo.recentForPopup(limit: maxResident + 1, inlineBytes: textInlineThreshold)
+            mayHaveOlderItems = recent.count > maxResident
+            items = Array(recent.prefix(maxResident))
         } catch {
             Log.clipboard.error("ClipboardCache loadAll failed: \(error.localizedDescription)")
         }
+    }
+
+    func popupPage(query: String, after id: Int64?, limit: Int) async throws -> ClipboardRepository.HistoryPage {
+        try await repo.popupPage(query: query, after: id, limit: limit, inlineBytes: textInlineThreshold)
     }
 
     /// Insert a newly captured item at the front. Pinned items stay above unpinned by sort.
@@ -61,6 +67,7 @@ final class ClipboardCache: ObservableObject {
         next.insert(stripLargeText(item), at: 0)
         Self.resort(&next)
         if next.count > maxResident {
+            mayHaveOlderItems = true
             next.removeLast(next.count - maxResident)
         }
         items = next
@@ -133,9 +140,7 @@ final class ClipboardCache: ObservableObject {
             if let t = item.textContent { return t }
             guard let id = item.id else { return nil }
             do {
-                if let full = try repo.fetchOne(id: id) {
-                    return full.textContent
-                }
+                return try repo.textContent(id: id)
             } catch {
                 Log.clipboard.error("fullText fetch failed: \(error.localizedDescription)")
             }
@@ -159,8 +164,10 @@ final class ClipboardCache: ObservableObject {
     private static func resort(_ list: inout [ClipItem]) {
         list.sort { a, b in
             if a.pinned != b.pinned { return a.pinned && !b.pinned }
-            // Use the effective timestamp so a used (bumped) item rises to the top.
-            return a.effectiveTimestamp > b.effectiveTimestamp
+            let aDate = a.lastUsedAt ?? a.createdAt
+            let bDate = b.lastUsedAt ?? b.createdAt
+            if aDate != bDate { return aDate > bDate }
+            return (a.id ?? 0) > (b.id ?? 0)
         }
     }
 }
