@@ -50,6 +50,30 @@ public sealed class StorageTests : IDisposable
     }
 
     [Fact]
+    public void FailedTrimPreservesAllVictimsAndRetriesLeadingByteOrderMark()
+    {
+        var t = new DateTime(2026, 1, 1);
+        var first = _repo.InsertOrTouch(Text("\uFEFFfirst", t), false).Item;
+        var second = _repo.InsertOrTouch(Text("second", t.AddSeconds(1)), false).Item;
+        _repo.InsertOrTouch(Text("keep", t.AddSeconds(2)), false);
+        var settings = new ClipboardSettings
+        {
+            ForeverHistoryEnabled = true, ForeverHistoryDirectory = _dir, MaxHistoryItems = 1
+        };
+        var service = new RetentionService(_repo, () => settings);
+        var conflict = Path.Combine(_dir, ForeverHistoryArchive.FileName(second));
+        File.WriteAllText(conflict, "different");
+        Assert.Throws<IOException>(() => service.Trim());
+        Assert.Equal(3, _repo.Count());
+        Assert.Equal("different", File.ReadAllText(conflict));
+        var archived = Path.Combine(_dir, ForeverHistoryArchive.FileName(first));
+        Assert.Equal(System.Text.Encoding.UTF8.GetBytes(first.TextContent!), File.ReadAllBytes(archived));
+        File.Delete(conflict);
+        Assert.Equal(2, service.Trim());
+        Assert.Equal("keep", Assert.Single(_repo.Page(0, 3)).TextContent);
+    }
+
+    [Fact]
     public void MigrationsApplyInOrder()
     {
         Assert.Equal(new[] { "v1", "v2_lastUsed", "v3_richText", "v4_orderIndex" }, _db.AppliedMigrations());

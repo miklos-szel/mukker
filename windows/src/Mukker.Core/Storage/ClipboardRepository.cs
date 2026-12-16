@@ -72,56 +72,81 @@ public sealed class ClipboardRepository
 
     private const string PopupColumns = """
         id, kind, CASE WHEN length(CAST(textContent AS BLOB)) < 3072 THEN textContent END,
-        imagePath, imageWidth, imageHeight, previewText, sourceApp, createdAt, pinned, contentHash, lastUsedAt, richTextPath
+        imagePath, imageWidth, imageHeight, previewText, sourceApp, createdAt, pinned, contentHash, lastUsedAt, richTextPath,
+        COALESCE(lastUsedAt, createdAt)
         """;
     private const string AfterCursor = """
-        WHERE (pinned, COALESCE(lastUsedAt, createdAt), id) < (
-            SELECT pinned, COALESCE(lastUsedAt, createdAt), id FROM clip_items WHERE id = $after
-        )
+        AND COALESCE(lastUsedAt, createdAt) <= $timestamp
+        AND (COALESCE(lastUsedAt, createdAt), id) < ($timestamp, $after)
         """;
 
+    public readonly record struct HistoryCursor(bool Pinned, double Timestamp, long Id);
+
+    internal static string PopupHistorySql(bool bounded, bool searching)
+    {
+        string columns = searching ? PopupColumns + ", textContent" : PopupColumns;
+        string boundary = bounded ? AfterCursor : "";
+        return $"SELECT {columns} FROM clip_items WHERE pinned = $pinned {boundary} {Order}, id DESC LIMIT $limit";
+    }
+
     /// <summary>Reads a lightweight page in display order. Search inspects full text in bounded batches.</summary>
-    public (List<ClipItem> Items, bool HasMore) PopupPage(string query, long? after, int limit,
+    public (List<ClipItem> Items, HistoryCursor? NextCursor) PopupPage(string query, HistoryCursor? after, int limit,
         CancellationToken cancellationToken = default)
     {
         var matches = new List<ClipItem>();
+        var seen = new HashSet<long>();
+        if (after is { } cursor) seen.Add(cursor.Id);
         var needle = query.ToLowerInvariant();
         bool searching = needle.Length > 0;
         const int scanSize = 32;
-        int batchSize = searching ? scanSize : limit + 1;
         int requested = limit + 1;
-        string projection = searching ? $"{PopupColumns}, textContent" : PopupColumns;
+        int batchSize = searching ? scanSize : requested;
+        HistoryCursor? pageEnd = null;
         do
         {
             cancellationToken.ThrowIfCancellationRequested();
             int scanned = 0;
-            string filter = after.HasValue ? AfterCursor : "";
-            long? next = after;
-            _db.Read($"SELECT {projection} FROM clip_items {filter} {Order}, id DESC LIMIT $limit", p =>
+            HistoryCursor? next = null;
+            // Each query fixes pinned so SQLite can seek into the timestamp index.
+            foreach (bool pinned in after?.Pinned == false ? new[] { false } : new[] { true, false })
             {
-                if (after.HasValue) p.AddWithValue("$after", after.Value);
-                p.AddWithValue("$limit", batchSize);
-            }, row =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (matches.Count == requested) return;
-                scanned++;
-                next = row.GetInt64(0);
-                if (!searching || Contains(6) || Contains(7) || Contains(13))
+                bool bounded = after is { } boundary && boundary.Pinned == pinned;
+                _db.Read(PopupHistorySql(bounded, searching), p =>
+                {
+                    p.AddWithValue("$pinned", pinned);
+                    p.AddWithValue("$limit", batchSize - scanned);
+                    if (bounded && after is { } start)
+                    {
+                        p.AddWithValue("$timestamp", start.Timestamp);
+                        p.AddWithValue("$after", start.Id);
+                    }
+                }, row =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (matches.Count == requested) return;
+                    scanned++;
+                    var observed = new HistoryCursor(pinned, row.GetDouble(13), row.GetInt64(0));
+                    next = observed;
+                    if (seen.Contains(observed.Id)
+                        || (searching && !Contains(6) && !Contains(7) && !Contains(14))) return;
                     matches.Add(Map(row));
+                    seen.Add(observed.Id);
+                    if (matches.Count == limit) pageEnd = observed;
 
-                bool Contains(int column) =>
-                    !row.IsDBNull(column) && row.GetString(column).ToLowerInvariant().Contains(needle);
-            });
-            if (matches.Count == requested)
-            {
-                matches.RemoveAt(limit);
-                return (matches, true);
+                    bool Contains(int column) =>
+                        !row.IsDBNull(column) && row.GetString(column).ToLowerInvariant().Contains(needle);
+                });
+                if (matches.Count == requested)
+                {
+                    matches.RemoveAt(limit);
+                    return (matches, pageEnd);
+                }
+                if (scanned == batchSize) break;
             }
             if (scanned < batchSize) break;
             after = next;
-        } while (searching);
-        return (matches, false);
+        } while (true);
+        return (matches, null);
     }
 
     public (int Count, long Bytes) Usage()
@@ -274,13 +299,13 @@ public sealed class ClipboardRepository
     }
 
     /// <summary>Keeps at most <paramref name="max"/> items, deleting the oldest unpinned ones.</summary>
-    public List<ClipItem> TrimTo(int max) => DeleteRows(() =>
+    public List<ClipItem> TrimTo(int max, string? archiveDirectory = null) => DeleteRows(() =>
     {
         var total = Count();
         if (total <= max) return [];
         return Query("WHERE pinned = 0 ORDER BY COALESCE(lastUsedAt, createdAt) ASC, id ASC LIMIT $n",
             p => p.AddWithValue("$n", total - max));
-    });
+    }, archiveDirectory);
 
     /// <summary>Unpinned items of <paramref name="kind"/> whose effective timestamp is before the cutoff.</summary>
     public List<ClipItem> ExpiredItems(ClipKind kind, DateTime cutoff) =>
@@ -290,16 +315,17 @@ public sealed class ClipboardRepository
             p.AddWithValue("$c", DbTime.ToDb(cutoff));
         });
 
-    public List<ClipItem> PurgeOlderThan(ClipKind kind, DateTime cutoff) =>
-        DeleteRows(() => ExpiredItems(kind, cutoff));
+    public List<ClipItem> PurgeOlderThan(ClipKind kind, DateTime cutoff, string? archiveDirectory = null) =>
+        DeleteRows(() => ExpiredItems(kind, cutoff), archiveDirectory);
 
     // Selection and deletion must share the same lock. The user can pin a
     // clip on the UI thread while background retention is in progress.
-    private List<ClipItem> DeleteRows(Func<List<ClipItem>> select)
+    private List<ClipItem> DeleteRows(Func<List<ClipItem>> select, string? archiveDirectory = null)
     {
         var items = _db.InTransaction(() =>
         {
             var victims = select();
+            if (archiveDirectory != null) ForeverHistoryArchive.Archive(victims, archiveDirectory);
             foreach (var it in victims)
                 _db.Exec("DELETE FROM clip_items WHERE id = $id", p => p.AddWithValue("$id", it.Id));
             return victims;

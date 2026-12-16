@@ -25,17 +25,17 @@ public sealed class PopupSearchTests
         var firstPage = repo.PopupPage("", null, 50);
         var ids = firstPage.Items.Select(item => item.Id).ToList();
         Assert.Equal(pinned, ids[0]);
-        Assert.True(firstPage.HasMore);
+        Assert.NotNull(firstPage.NextCursor);
         var page = firstPage;
-        while (page.HasMore && ids.Count <= 512)
+        while (page.NextCursor is { } cursor && ids.Count < 512)
         {
-            page = repo.PopupPage("", ids[^1], 50);
+            page = repo.PopupPage("", cursor, 50);
             ids.AddRange(page.Items.Select(item => item.Id));
         }
         Assert.Equal(512, ids.Count);
         Assert.Equal(oldest, ids[^1]);
         Assert.Equal(ids.Count, ids.Distinct().Count());
-        Assert.False(page.HasMore);
+        Assert.Null(page.NextCursor);
 
         var match = Assert.Single(repo.PopupPage("STRAßE NEEDLE", null, 50).Items);
         Assert.Equal(oldest, match.Id);
@@ -45,6 +45,57 @@ public sealed class PopupSearchTests
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         Assert.Throws<OperationCanceledException>(() => repo.PopupPage("needle", null, 50, cancelled.Token));
+    }
+
+    [Theory]
+    [InlineData(false, "")]
+    [InlineData(true, "needle")]
+    public void ContinuesFromObservedBoundaryWhenOriginalRowChanges(bool move, string query)
+    {
+        using var db = Database.InMemory();
+        var repo = new ClipboardRepository(db, Path.GetTempPath());
+        var date = new DateTime(2026, 1, 1);
+        long Insert(string text, int minutes, bool pinned = false) => repo.InsertOrTouch(new ClipItem
+        {
+            Kind = ClipKind.Text, TextContent = "needle " + text, PreviewText = text,
+            ContentHash = text, CreatedAt = date.AddMinutes(minutes), Pinned = pinned,
+        }, false).Item.Id;
+
+        var oldest = Insert("oldest", 0);
+        var boundary = Insert("boundary", 1);
+        var newest = Insert("newest", 2);
+        var pinned = Insert("pinned", -1, true);
+        var first = repo.PopupPage(query, null, 3);
+        Assert.Equal(new[] { pinned, newest, boundary }, first.Items.Select(item => item.Id));
+        Assert.NotNull(first.NextCursor);
+
+        if (move) repo.Touch(boundary, date.AddMinutes(3));
+        else repo.Delete(boundary);
+
+        var next = repo.PopupPage(query, first.NextCursor, 3);
+        Assert.Equal(oldest, Assert.Single(next.Items).Id);
+        Assert.Null(next.NextCursor);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PopupContinuationSeeksHistoryIndexWithoutSorting(bool searching)
+    {
+        using var db = Database.InMemory();
+        var details = new List<string>();
+        db.Read("EXPLAIN QUERY PLAN " + ClipboardRepository.PopupHistorySql(bounded: true, searching: searching), p =>
+        {
+            p.AddWithValue("$pinned", false);
+            p.AddWithValue("$timestamp", 100.0);
+            p.AddWithValue("$after", 2);
+            p.AddWithValue("$limit", 32);
+        }, row => details.Add(row.GetString(3)));
+        var plan = string.Join("\n", details);
+        Assert.Contains("SEARCH", plan);
+        Assert.Contains("idx_clip_order", plan);
+        Assert.Contains("<expr><", plan);
+        Assert.DoesNotContain("TEMP B-TREE", plan);
     }
 
     [Fact]

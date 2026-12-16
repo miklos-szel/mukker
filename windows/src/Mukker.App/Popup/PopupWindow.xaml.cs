@@ -36,8 +36,17 @@ internal sealed class PopupController
         else Show();
     }
 
-    public void Show()
+    public async void Show()
     {
+        var foreground = Native.GetForegroundWindow();
+        var ready = await _host.WaitForStartupSweep();
+        if (Native.GetForegroundWindow() != foreground) return;
+        if (!ready)
+        {
+            MessageBox.Show("Could not clean up expired history. Check your archive folder and try again.",
+                "Clipboard history", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         // Capture the target before we activate, or we lose it.
         TargetWindow = Native.IsOwnWindow(Native.GetForegroundWindow())
             ? null : Clipboard.Paster.Target.CaptureAsync().GetAwaiter().GetResult();
@@ -64,7 +73,7 @@ public partial class PopupWindow : Window
     private CancellationTokenSource? _resultsRequest;
     private CancellationTokenSource? _previewRequest;
     private bool _changingScope;
-    private bool _hasMoreClips;
+    private ClipboardRepository.HistoryCursor? _nextClipCursor;
     private bool _modal;
     private bool _hiding;
 
@@ -204,7 +213,7 @@ public partial class PopupWindow : Window
     {
         _resultsRequest?.Cancel();
         _resultsRequest = null;
-        _hasMoreClips = false;
+        _nextClipCursor = null;
     }
 
     private void SetResultsStatus(string? text)
@@ -235,10 +244,10 @@ public partial class PopupWindow : Window
         try
         {
             if (debounce && query.Length > 0) await Task.Delay(120, token);
-            var (rows, hasMore) = await Task.Run(() => ReadResults(query, collection, token), token);
+            var (rows, nextCursor) = await Task.Run(() => ReadResults(query, collection, token), token);
             token.ThrowIfCancellationRequested();
             foreach (var row in rows) _rows.Add(row);
-            _hasMoreClips = hasMore;
+            _nextClipCursor = nextCursor;
             var restore = selectedKey == null ? null : rows.FirstOrDefault(row => KeyOf(row) == selectedKey);
             if (restore == null && preferredIndex is int index && rows.Count > 0)
                 restore = rows.Skip(Math.Clamp(index, 0, rows.Count - 1)).FirstOrDefault(row => row.Selectable);
@@ -262,7 +271,7 @@ public partial class PopupWindow : Window
         }
     }
 
-    private (List<PopupRow> Rows, bool HasMore) ReadResults(string query, SnippetCollection? collection,
+    private (List<PopupRow> Rows, ClipboardRepository.HistoryCursor? NextCursor) ReadResults(string query, SnippetCollection? collection,
         CancellationToken token)
     {
         var rows = new List<PopupRow>();
@@ -271,7 +280,7 @@ public partial class PopupWindow : Window
             rows.Add(new HeaderRow(collection.Name, canGoBack: true));
             rows.AddRange(_host.Snippets.SearchByName(query, collection.Id, cancellationToken: token)
                 .Select(s => new SnippetRow(s, collection.Name)));
-            return (rows, false);
+            return (rows, null);
         }
 
         if (query.Length == 0)
@@ -295,13 +304,13 @@ public partial class PopupWindow : Window
             }
         }
 
-        var (clips, hasMore) = _host.Clips.PopupPage(query, null, PageSize, token);
+        var (clips, nextCursor) = _host.Clips.PopupPage(query, null, PageSize, token);
         if (clips.Count > 0)
         {
             rows.Add(new HeaderRow("Clipboard History"));
             rows.AddRange(clips.Select(item => new ClipRow(item)));
         }
-        return (rows, hasMore);
+        return (rows, nextCursor);
     }
 
     private static string? KeyOf(PopupRow? r) => r switch
@@ -314,19 +323,24 @@ public partial class PopupWindow : Window
 
     private async Task LoadMoreClipsAsync()
     {
-        if (!_hasMoreClips || _collection != null || _resultsRequest != null) return;
-        var after = _rows.OfType<ClipRow>().LastOrDefault()?.Item.Id;
-        if (after == null) return;
+        if (_nextClipCursor is not { } after || _collection != null || _resultsRequest != null) return;
         var query = Search.Text.Trim();
         using var request = new CancellationTokenSource();
         _resultsRequest = request;
         var token = request.Token;
         try
         {
-            var (clips, hasMore) = await Task.Run(() => _host.Clips.PopupPage(query, after, PageSize, token), token);
-            token.ThrowIfCancellationRequested();
-            foreach (var clip in clips) _rows.Add(new ClipRow(clip));
-            _hasMoreClips = hasMore;
+            var existing = _rows.OfType<ClipRow>().Select(row => row.Item.Id).ToHashSet();
+            do
+            {
+                var (clips, nextCursor) = await Task.Run(() => _host.Clips.PopupPage(query, after, PageSize, token), token);
+                token.ThrowIfCancellationRequested();
+                _nextClipCursor = nextCursor;
+                var additions = clips.Where(clip => existing.Add(clip.Id)).ToList();
+                foreach (var clip in additions) _rows.Add(new ClipRow(clip));
+                if (additions.Count > 0 || nextCursor is not { } next) break;
+                after = next;
+            } while (true);
             SetResultsStatus(null);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -334,7 +348,7 @@ public partial class PopupWindow : Window
         {
             if (token.IsCancellationRequested) return;
             AppHost.Log($"popup history page: {ex.GetType().Name}");
-            _hasMoreClips = false;
+            _nextClipCursor = null;
             SetResultsStatus("Couldn’t load more clipboard history.");
         }
         finally

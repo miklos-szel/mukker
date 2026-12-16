@@ -112,7 +112,7 @@ public static class ForeverHistoryArchive
             var path = Path.Combine(directory, FileName(it));
             if (File.Exists(path))
             {
-                if (File.ReadAllText(path) != it.TextContent) throw new IOException("An archive file has different content.");
+                if (!File.ReadAllBytes(path).AsSpan().SequenceEqual(Encoding.UTF8.GetBytes(it.TextContent))) throw new IOException("An archive file has different content.");
                 continue;
             }
             var temp = Path.Combine(directory, Path.GetRandomFileName());
@@ -149,9 +149,7 @@ public sealed class RetentionService
             var span = s.RetentionFor(kind);
             if (span is null) continue;
             var cutoff = now - span.Value;
-            if (s.ForeverHistoryEnabled && kind == ClipKind.Text)
-                ForeverHistoryArchive.Archive(_repo.ExpiredItems(kind, cutoff), s.ForeverHistoryDirectory ?? AppPaths.DefaultForeverHistoryDirectory);
-            removed += _repo.PurgeOlderThan(kind, cutoff).Count;
+            removed += _repo.PurgeOlderThan(kind, cutoff, ArchiveDirectory(s)).Count;
         }
         return removed;
     }
@@ -160,9 +158,9 @@ public sealed class RetentionService
     public int Trim()
     {
         var s = _settings();
-        var removed = _repo.TrimTo(Math.Max(1, s.MaxHistoryItems));
-        if (s.ForeverHistoryEnabled)
-            ForeverHistoryArchive.Archive(removed, s.ForeverHistoryDirectory ?? AppPaths.DefaultForeverHistoryDirectory);
-        return removed.Count;
+        return _repo.TrimTo(Math.Max(1, s.MaxHistoryItems), ArchiveDirectory(s)).Count;
     }
+
+    private static string? ArchiveDirectory(ClipboardSettings settings) =>
+        settings.ForeverHistoryEnabled ? settings.ForeverHistoryDirectory ?? AppPaths.DefaultForeverHistoryDirectory : null;
 }
