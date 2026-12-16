@@ -181,10 +181,13 @@ public class TranslationTests
         Assert.Equal("sonnet", args[^1]);
     }
 
+    // Use native separators throughout the mock filesystem, including the root.
+    private static readonly string AppData = Path.GetFullPath("/appdata");
+
     private static CliLocator Locator(Dictionary<string, string> files) => new(
         fileExists: files.ContainsKey,
         readFile: p => files.TryGetValue(p, out var v) ? v : null,
-        env: new Dictionary<string, string?> { ["USERPROFILE"] = "/home", ["APPDATA"] = "/appdata", ["LOCALAPPDATA"] = "/local", ["PATH"] = "/bin" });
+        env: new Dictionary<string, string?> { ["USERPROFILE"] = "/home", ["APPDATA"] = AppData, ["LOCALAPPDATA"] = "/local", ["PATH"] = "/bin" });
 
     [Fact]
     public void OverrideThatDoesNotExistIsNotFound()
@@ -197,8 +200,8 @@ public class TranslationTests
     [Fact]
     public void NpmShimIsUnwrappedToNode()
     {
-        var shim = Path.Combine("/appdata", "npm", "codex.cmd");
-        var node = Path.Combine("/appdata", "npm", "node.exe");
+        var shim = Path.Combine(AppData, "npm", "codex.cmd");
+        var node = Path.Combine(AppData, "npm", "node.exe");
         var loc = Locator(new()
         {
             [shim] = "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
