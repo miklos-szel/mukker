@@ -21,8 +21,6 @@ internal static class ScrollingCapture
 
     public static async Task<BitmapSource> Run(Int32Rect region, Grab first, int heightLimit, double speed)
     {
-        if (first.Height == heightLimit) return first.ToBitmap();
-
         using var progress = new ScrollingCaptureProgress();
         progress.Update(first.Height, heightLimit);
         progress.ShowFor(region);
@@ -69,8 +67,14 @@ internal static class ScrollingCapture
         {
             // Each grab overwrites the same managed buffer and GDI surface. Only
             // the signatures and compact strips we commit outlive a capture step.
-            using var capturer = new ScreenGrabber.RegionCapturer(region);
-            var stitchedSig = await Task.Run(() => Signatures(first));
+            // The page can change while the selection overlay is up. Use the
+            // same capped live pixels for the output and the first comparison.
+            var bounds = new Int32Rect(region.X, region.Y, region.Width, first.Height);
+            using var capturer = new ScreenGrabber.RegionCapturer(bounds);
+            var baseline = await GrabSettled(capturer, ShouldFinish);
+            if (baseline is not { } settled) return first.Height;
+            Buffer.BlockCopy(settled.Frame.Pixels, 0, first.Pixels, 0, first.Pixels.Length);
+            var stitchedSig = settled.Signatures;
             var notches = 2;
             var stalls = 0;
 

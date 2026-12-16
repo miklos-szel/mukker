@@ -106,7 +106,7 @@ final class ScreenCaptureService {
 
     /// Build a region capturer for the given display id.
     func regionCapturer(displayID: CGDirectDisplayID, excludingWindow: CGWindowID? = nil) async throws -> RegionCapturer {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: excludingWindow == nil)
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw ScreenCaptureError.displayNotFound
         }

@@ -103,21 +103,30 @@ final class ScrollingCaptureService {
         let progress = ScrollingCaptureProgress(visibleFrame: visibleFrame, avoiding: desktopRegion)
         defer { progress.orderOut(nil) }
         progress.update(height: pixelHeight, limit: limit)
+        let overlaps = progress.frame.intersects(desktopRegion)
+        // Keep the panel ordered in so ScreenCaptureKit can discover its ID.
+        if overlaps { progress.alphaValue = 0 }
         progress.orderFrontRegardless()
 
-        let capturer: ScreenCaptureService.RegionCapturer
-        do {
-            let excluded = progress.frame.intersects(desktopRegion) ? CGWindowID(progress.windowNumber) : nil
-            capturer = try await ScreenCaptureService.shared.regionCapturer(displayID: displayID, excludingWindow: excluded)
-        } catch ScreenCaptureError.windowNotFound {
-            // ScreenCaptureKit may omit a window that has only just been shown.
-            // Hide the indicator if an overlapping window cannot be excluded.
-            progress.orderOut(nil)
-            guard let fallback = try? await ScreenCaptureService.shared.regionCapturer(displayID: displayID) else {
-                return firstFrame
+        var candidate: ScreenCaptureService.RegionCapturer?
+        if overlaps {
+            let window = CGWindowID(progress.windowNumber)
+            for attempt in 0..<3 {
+                if attempt > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+                guard !finishRequested else { return firstFrame }
+                if let filtered = try? await ScreenCaptureService.shared.regionCapturer(
+                    displayID: displayID, excludingWindow: window) {
+                    candidate = filtered
+                    progress.alphaValue = 1
+                    break
+                }
             }
-            capturer = fallback
-        } catch {
+            if candidate == nil { progress.orderOut(nil) }
+        }
+        if candidate == nil {
+            candidate = try? await ScreenCaptureService.shared.regionCapturer(displayID: displayID)
+        }
+        guard let capturer = candidate else {
             Log.capture.error("scrolling capture: could not build region capturer")
             return firstFrame
         }
