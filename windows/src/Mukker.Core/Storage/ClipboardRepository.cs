@@ -54,6 +54,16 @@ public sealed class ClipboardRepository
 
     public ClipItem? Get(long id) => Query("WHERE id = $id", p => p.AddWithValue("$id", id)).FirstOrDefault();
 
+    public ClipItem? GetForPopup(long id, PopupHistoryCutoffs? cutoffs)
+    {
+        if (cutoffs is not { } retention) return Get(id);
+        return Query($"WHERE id = $id AND (pinned != 0 OR {RetainedByAge})", p =>
+        {
+            p.AddWithValue("$id", id);
+            retention.Bind(p);
+        }).FirstOrDefault();
+    }
+
     public ClipItem? FindByHash(string hash) =>
         Query("WHERE contentHash = $h LIMIT 1", p => p.AddWithValue("$h", hash)).FirstOrDefault();
 
@@ -79,19 +89,50 @@ public sealed class ClipboardRepository
         AND COALESCE(lastUsedAt, createdAt) <= $timestamp
         AND (COALESCE(lastUsedAt, createdAt), id) < ($timestamp, $after)
         """;
+    private const string RetainedByAge = """
+        COALESCE(COALESCE(lastUsedAt, createdAt) >= CASE kind
+            WHEN 'text' THEN $textCutoff
+            WHEN 'image' THEN $imageCutoff
+            ELSE $fileCutoff
+        END, 1)
+        """;
 
     public readonly record struct HistoryCursor(bool Pinned, double Timestamp, long Id);
 
-    internal static string PopupHistorySql(bool bounded, bool searching)
+    public readonly struct PopupHistoryCutoffs
+    {
+        private readonly double? _text;
+        private readonly double? _image;
+        private readonly double? _file;
+
+        public PopupHistoryCutoffs(ClipboardSettings settings, DateTime now)
+        {
+            _text = Cutoff(ClipKind.Text);
+            _image = Cutoff(ClipKind.Image);
+            _file = Cutoff(ClipKind.File);
+
+            double? Cutoff(ClipKind kind) => settings.RetentionFor(kind) is { } span ? DbTime.ToDb(now - span) : null;
+        }
+
+        internal void Bind(SqliteParameterCollection parameters)
+        {
+            parameters.AddWithValue("$textCutoff", (object?)_text ?? DBNull.Value);
+            parameters.AddWithValue("$imageCutoff", (object?)_image ?? DBNull.Value);
+            parameters.AddWithValue("$fileCutoff", (object?)_file ?? DBNull.Value);
+        }
+    }
+
+    internal static string PopupHistorySql(bool bounded, bool searching, bool filterExpired = false)
     {
         string columns = searching ? PopupColumns + ", textContent" : PopupColumns;
         string boundary = bounded ? AfterCursor : "";
-        return $"SELECT {columns} FROM clip_items WHERE pinned = $pinned {boundary} {Order}, id DESC LIMIT $limit";
+        string retention = filterExpired ? $"AND {RetainedByAge}" : "";
+        return $"SELECT {columns} FROM clip_items WHERE pinned = $pinned {boundary} {retention} {Order}, id DESC LIMIT $limit";
     }
 
     /// <summary>Reads a lightweight page in display order. Search inspects full text in bounded batches.</summary>
     public (List<ClipItem> Items, HistoryCursor? NextCursor) PopupPage(string query, HistoryCursor? after, int limit,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, PopupHistoryCutoffs? cutoffs = null)
     {
         var matches = new List<ClipItem>();
         var seen = new HashSet<long>();
@@ -111,10 +152,12 @@ public sealed class ClipboardRepository
             foreach (bool pinned in after?.Pinned == false ? new[] { false } : new[] { true, false })
             {
                 bool bounded = after is { } boundary && boundary.Pinned == pinned;
-                _db.Read(PopupHistorySql(bounded, searching), p =>
+                bool filterExpired = !pinned && cutoffs.HasValue;
+                _db.Read(PopupHistorySql(bounded, searching, filterExpired), p =>
                 {
                     p.AddWithValue("$pinned", pinned);
                     p.AddWithValue("$limit", batchSize - scanned);
+                    if (filterExpired && cutoffs is { } retention) retention.Bind(p);
                     if (bounded && after is { } start)
                     {
                         p.AddWithValue("$timestamp", start.Timestamp);
@@ -273,6 +316,43 @@ public sealed class ClipboardRepository
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>Merges only while the expected text rows are still the two newest copies.</summary>
+    public bool TryMergeText(ClipItem target, ClipItem fragment, string merged, DateTime when)
+    {
+        var hash = ClipText.Sha256(merged);
+        var preview = ClipText.Preview(merged);
+        var result = _db.InTransaction<(bool Updated, string? RichTextPath)>(() =>
+        {
+            var newest = NewestTexts(2);
+            if (newest.Count != 2 || !Matches(newest[0], fragment) || !Matches(newest[1], target))
+                return (false, null);
+
+            var updated = _db.Exec("""
+                UPDATE clip_items
+                SET textContent = $text, contentHash = $hash, previewText = $preview,
+                    richTextPath = NULL, lastUsedAt = $used
+                WHERE id = $id
+                """, p =>
+            {
+                p.AddWithValue("$text", merged);
+                p.AddWithValue("$hash", hash);
+                p.AddWithValue("$preview", preview);
+                p.AddWithValue("$used", DbTime.ToDb(when));
+                p.AddWithValue("$id", target.Id);
+            });
+            return (updated == 1, newest[1].RichTextPath);
+        });
+
+        if (!result.Updated) return false;
+        if (result.RichTextPath is { } path) DeleteFileIfUnreferenced(path);
+        Changed?.Invoke(this, EventArgs.Empty);
+        return true;
+
+        static bool Matches(ClipItem current, ClipItem expected) =>
+            current.Id == expected.Id && current.Kind == expected.Kind && current.Pinned == expected.Pinned
+            && current.ContentHash == expected.ContentHash && current.TextContent == expected.TextContent;
+    }
+
     public void Delete(long id)
     {
         DeleteRows(() => Query("WHERE id = $id", p => p.AddWithValue("$id", id)));
@@ -299,13 +379,13 @@ public sealed class ClipboardRepository
     }
 
     /// <summary>Keeps at most <paramref name="max"/> items, deleting the oldest unpinned ones.</summary>
-    public List<ClipItem> TrimTo(int max, string? archiveDirectory = null) => DeleteRows(() =>
+    public List<ClipItem> TrimTo(int max, string? archiveDirectory = null, Func<bool>? stillCurrent = null) => DeleteRows(() =>
     {
         var total = Count();
         if (total <= max) return [];
         return Query("WHERE pinned = 0 ORDER BY COALESCE(lastUsedAt, createdAt) ASC, id ASC LIMIT $n",
             p => p.AddWithValue("$n", total - max));
-    }, archiveDirectory);
+    }, archiveDirectory, stillCurrent);
 
     /// <summary>Unpinned items of <paramref name="kind"/> whose effective timestamp is before the cutoff.</summary>
     public List<ClipItem> ExpiredItems(ClipKind kind, DateTime cutoff) =>
@@ -320,12 +400,15 @@ public sealed class ClipboardRepository
 
     // Selection and deletion must share the same lock. The user can pin a
     // clip on the UI thread while background retention is in progress.
-    private List<ClipItem> DeleteRows(Func<List<ClipItem>> select, string? archiveDirectory = null)
+    private List<ClipItem> DeleteRows(Func<List<ClipItem>> select, string? archiveDirectory = null, Func<bool>? stillCurrent = null)
     {
         var items = _db.InTransaction(() =>
         {
             var victims = select();
+            if (victims.Count == 0 || stillCurrent?.Invoke() == false) return new List<ClipItem>();
             if (archiveDirectory != null) ForeverHistoryArchive.Archive(victims, archiveDirectory);
+            // Settings have a separate lock. Archive I/O can outlive the policy.
+            if (stillCurrent?.Invoke() == false) return new List<ClipItem>();
             foreach (var it in victims)
                 _db.Exec("DELETE FROM clip_items WHERE id = $id", p => p.AddWithValue("$id", it.Id));
             return victims;

@@ -67,7 +67,7 @@ public sealed class AppHost : IDisposable
         Database = new Database(Paths.DatabasePath);
         Clips = new ClipboardRepository(Database, Paths.DataDirectory);
         Snippets = new SnippetRepository(Database);
-        Retention = new RetentionService(Clips, () => Settings.Current.Clipboard);
+        Retention = new RetentionService(Clips, Settings.ReadRetentionSettings);
 
         MessageWindow = new MessageWindow();
         HotKeys = new HotKeyManager(MessageWindow);
@@ -200,9 +200,10 @@ public sealed class AppHost : IDisposable
             {
                 Retention.Sweep(DateTime.Now);
                 swept = true;
-                Retention.Trim();
             }
             catch (Exception e) { Log($"retention: {e.Message}"); }
+            try { Retention.Trim(); }
+            catch (Exception e) { Log($"history trim: {e.GetType().Name}"); }
         });
         return swept;
     }

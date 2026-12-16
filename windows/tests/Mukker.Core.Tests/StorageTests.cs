@@ -64,13 +64,47 @@ public sealed class StorageTests : IDisposable
         var conflict = Path.Combine(_dir, ForeverHistoryArchive.FileName(second));
         File.WriteAllText(conflict, "different");
         Assert.Throws<IOException>(() => service.Trim());
+        Assert.True(service.TrimFailed);
         Assert.Equal(3, _repo.Count());
         Assert.Equal("different", File.ReadAllText(conflict));
         var archived = Path.Combine(_dir, ForeverHistoryArchive.FileName(first));
         Assert.Equal(System.Text.Encoding.UTF8.GetBytes(first.TextContent!), File.ReadAllBytes(archived));
         File.Delete(conflict);
         Assert.Equal(2, service.Trim());
+        Assert.False(service.TrimFailed);
         Assert.Equal("keep", Assert.Single(_repo.Page(0, 3)).TextContent);
+    }
+
+    [Fact]
+    public void TrimRejectsSupersededLimitAfterArchiving()
+    {
+        var t = new DateTime(2026, 1, 1);
+        var old = _repo.InsertOrTouch(Text("old", t), false).Item;
+        _repo.InsertOrTouch(Text("fresh", t.AddSeconds(1)), false);
+        var store = new SettingsStore(Path.Combine(_dir, "settings.json"));
+        store.Update(s =>
+        {
+            s.Clipboard.MaxHistoryItems = 1;
+            s.Clipboard.ForeverHistoryEnabled = true;
+            s.Clipboard.ForeverHistoryDirectory = _dir;
+        });
+        var file = Path.Combine(_dir, ForeverHistoryArchive.FileName(old));
+        var extend = true;
+        var service = new RetentionService(_repo, () =>
+        {
+            if (extend && File.Exists(file))
+            {
+                extend = false;
+                store.Update(s => s.Clipboard.MaxHistoryItems = 2);
+            }
+            return store.ReadRetentionSettings();
+        });
+        Assert.Equal(0, service.Trim());
+        Assert.True(File.Exists(file));
+        Assert.Equal(2, _repo.Count());
+        store.Update(s => s.Clipboard.MaxHistoryItems = 1);
+        Assert.Equal(1, service.Trim());
+        Assert.Equal("fresh", Assert.Single(_repo.Page(0, 3)).TextContent);
     }
 
     [Fact]

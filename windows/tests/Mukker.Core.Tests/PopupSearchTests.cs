@@ -1,3 +1,4 @@
+using Mukker.Core.Clipboard;
 using Mukker.Core.Settings;
 using Mukker.Core.Storage;
 
@@ -96,6 +97,63 @@ public sealed class PopupSearchTests
         Assert.Contains("idx_clip_order", plan);
         Assert.Contains("<expr><", plan);
         Assert.DoesNotContain("TEMP B-TREE", plan);
+    }
+
+    [Fact]
+    public void FailedArchiveCanBeHiddenFromBothPagesAndFullClipReads()
+    {
+        using var db = Database.InMemory();
+        var repo = new ClipboardRepository(db, Path.GetTempPath());
+        var now = new DateTime(2026, 1, 10, 12, 0, 0, DateTimeKind.Utc);
+        var archiveFile = Path.GetTempFileName();
+        try
+        {
+            var settings = new ClipboardSettings
+            {
+                TextRetention = Retention.Day, ImageRetention = Retention.Week, FileRetention = Retention.Forever,
+                ForeverHistoryEnabled = true, ForeverHistoryDirectory = archiveFile,
+            };
+            long Insert(string label, ClipKind kind, int daysOld, bool pinned = false) => repo.InsertOrTouch(new ClipItem
+            {
+                Kind = kind, TextContent = kind == ClipKind.Image ? null : label,
+                PreviewText = label, ContentHash = label, CreatedAt = now.AddDays(-daysOld), Pinned = pinned,
+            }, false).Item.Id;
+
+            var expiredText = Insert("needle expired text", ClipKind.Text, 2);
+            var expiredImage = Insert("needle expired image", ClipKind.Image, 8);
+            var pinnedText = Insert("needle pinned", ClipKind.Text, 30, pinned: true);
+            var touchedText = Insert("needle touched", ClipKind.Text, 6);
+            repo.Touch(touchedText, now);
+            var atCutoff = Insert("needle at cutoff", ClipKind.Text, 1);
+            var freshImage = Insert("needle fresh image", ClipKind.Image, 3);
+            var foreverFile = Insert("needle forever file", ClipKind.File, 90);
+
+            Assert.ThrowsAny<IOException>(() => new RetentionService(repo, () => settings).Sweep(now));
+            Assert.NotNull(repo.Get(expiredText));
+            Assert.NotNull(repo.Get(expiredImage));
+
+            var cutoffs = new ClipboardRepository.PopupHistoryCutoffs(settings, now);
+            foreach (var query in new[] { "", "needle" })
+            {
+                var first = repo.PopupPage(query, null, 2, cutoffs: cutoffs);
+                Assert.Equal(new[] { pinnedText, touchedText }, first.Items.Select(clip => clip.Id));
+                Assert.NotNull(first.NextCursor);
+                var next = repo.PopupPage(query, first.NextCursor, 3, cutoffs: cutoffs);
+                Assert.Equal(new[] { atCutoff, freshImage, foreverFile }, next.Items.Select(clip => clip.Id));
+                Assert.Null(next.NextCursor);
+            }
+
+            Assert.Null(repo.GetForPopup(expiredText, cutoffs));
+            Assert.Null(repo.GetForPopup(expiredImage, cutoffs));
+            Assert.NotNull(repo.GetForPopup(pinnedText, cutoffs));
+            Assert.NotNull(repo.GetForPopup(foreverFile, cutoffs));
+            Assert.NotNull(repo.GetForPopup(atCutoff, cutoffs));
+            Assert.Null(repo.GetForPopup(atCutoff, new ClipboardRepository.PopupHistoryCutoffs(settings, now.AddSeconds(1))));
+
+            settings.TextRetention = Retention.Forever;
+            Assert.NotNull(repo.GetForPopup(expiredText, new ClipboardRepository.PopupHistoryCutoffs(settings, now)));
+        }
+        finally { File.Delete(archiveFile); }
     }
 
     [Fact]

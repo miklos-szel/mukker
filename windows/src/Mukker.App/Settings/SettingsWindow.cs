@@ -280,9 +280,14 @@ internal sealed partial class SettingsWindow : Window
             {
                 var info = await System.Threading.Tasks.Task.Run(() => _host.Clips.Usage());
                 usage.Text = $"{info.Count:N0} items · {info.Bytes / 1048576.0:N2} MiB of clipboard content";
+                if (_host.Retention.TrimFailed && info.Count > S.Clipboard.MaxHistoryItems)
+                    usage.Text += "\nHistory exceeds the item limit. Cleanup failed. Check the archive folder and available space.";
             }
             catch { usage.Text = "History size unavailable"; }
         }
+        void TrimStatusChanged() => Dispatcher.BeginInvoke(() => RefreshSize(null, EventArgs.Empty));
+        _host.Retention.TrimStatusChanged += TrimStatusChanged;
+        Closed += (_, _) => _host.Retention.TrimStatusChanged -= TrimStatusChanged;
         usage.Loaded += (_, _) => RefreshSize(null, EventArgs.Empty);
         clear.Click += async (_, _) =>
         {

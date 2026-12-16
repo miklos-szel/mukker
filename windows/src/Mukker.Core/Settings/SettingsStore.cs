@@ -58,9 +58,14 @@ public sealed class SettingsStore
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
+    public ClipboardSettings ReadRetentionSettings()
+    {
+        lock (_lock) return Current.Clipboard.RetentionSnapshot();
+    }
+
     public void Update(Action<AppSettings> mutate)
     {
-        mutate(Current);
+        lock (_lock) mutate(Current);
         Save();
     }
 }

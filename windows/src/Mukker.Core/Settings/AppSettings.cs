@@ -94,6 +94,9 @@ public sealed class ClipboardSettings
         new() { Name = "RoboForm", ExtensionId = "pnlccmojcmeohlpggmfnbbiapkmbliob" },
     ];
 
+    // Retention reads only scalar values and immutable strings, never the shared lists.
+    internal ClipboardSettings RetentionSnapshot() => (ClipboardSettings)MemberwiseClone();
+
     public TimeSpan? RetentionFor(ClipKind kind) => ToTimeSpan(kind switch
     {
         ClipKind.Text => TextRetention,

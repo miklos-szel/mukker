@@ -25,6 +25,7 @@ internal sealed class PopupController
 {
     private readonly AppHost _host;
     private PopupWindow? _window;
+    private CancellationTokenSource? _pendingOpen;
     public Clipboard.Paster.Target? TargetWindow { get; private set; }
 
     public PopupController(AppHost host) => _host = host;
@@ -32,26 +33,47 @@ internal sealed class PopupController
     /// <summary>The hotkey toggles: a second press closes the popup.</summary>
     public void Toggle()
     {
-        if (_window is { IsVisible: true }) _window.HidePopup();
-        else Show();
+        if (_pendingOpen != null || _window is { IsVisible: true })
+        {
+            CancelPendingOpen();
+            _window?.HidePopup();
+            return;
+        }
+        Show();
     }
 
     public async void Show()
     {
+        CancelPendingOpen();
+        using var request = new CancellationTokenSource();
+        _pendingOpen = request;
+        var token = request.Token;
         var foreground = Native.GetForegroundWindow();
-        var ready = await _host.WaitForStartupSweep();
-        if (Native.GetForegroundWindow() != foreground) return;
-        if (!ready)
+        try
         {
-            MessageBox.Show("Could not clean up expired history. Check your archive folder and try again.",
-                "Clipboard history", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
+            var ready = await _host.WaitForStartupSweep().WaitAsync(token);
+            token.ThrowIfCancellationRequested();
+            if (Native.GetForegroundWindow() != foreground) return;
+            // Capture the target before we activate, or we lose it.
+            var target = Native.IsOwnWindow(foreground) ? null : await Clipboard.Paster.Target.CaptureAsync();
+            token.ThrowIfCancellationRequested();
+            if (Native.GetForegroundWindow() != foreground) return;
+            TargetWindow = target;
+            _window ??= new PopupWindow(_host, this);
+            _window.ShowPopup(filterExpired: !ready);
         }
-        // Capture the target before we activate, or we lose it.
-        TargetWindow = Native.IsOwnWindow(Native.GetForegroundWindow())
-            ? null : Clipboard.Paster.Target.CaptureAsync().GetAwaiter().GetResult();
-        _window ??= new PopupWindow(_host, this);
-        _window.ShowPopup();
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally
+        {
+            if (_pendingOpen == request) _pendingOpen = null;
+        }
+    }
+
+    private void CancelPendingOpen()
+    {
+        var pendingOpen = _pendingOpen;
+        _pendingOpen = null;
+        pendingOpen?.Cancel();
     }
 
     public void Restore()
@@ -73,6 +95,7 @@ public partial class PopupWindow : Window
     private CancellationTokenSource? _resultsRequest;
     private CancellationTokenSource? _previewRequest;
     private bool _changingScope;
+    private bool _filterExpired;
     private ClipboardRepository.HistoryCursor? _nextClipCursor;
     private bool _modal;
     private bool _hiding;
@@ -98,9 +121,12 @@ public partial class PopupWindow : Window
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr h, int i, int v);
 
     private ClipboardSettings Settings => _host.Settings.Current.Clipboard;
+    private ClipboardRepository.PopupHistoryCutoffs? HistoryCutoffs => _filterExpired
+        ? new ClipboardRepository.PopupHistoryCutoffs(Settings, DateTime.Now) : null;
 
-    internal void ShowPopup()
+    internal void ShowPopup(bool filterExpired)
     {
+        _filterExpired = filterExpired;
         ApplyAppearance();
         ChangeScope(null);
         Show();
@@ -244,7 +270,8 @@ public partial class PopupWindow : Window
         try
         {
             if (debounce && query.Length > 0) await Task.Delay(120, token);
-            var (rows, nextCursor) = await Task.Run(() => ReadResults(query, collection, token), token);
+            var cutoffs = HistoryCutoffs;
+            var (rows, nextCursor) = await Task.Run(() => ReadResults(query, collection, cutoffs, token), token);
             token.ThrowIfCancellationRequested();
             foreach (var row in rows) _rows.Add(row);
             _nextClipCursor = nextCursor;
@@ -271,7 +298,8 @@ public partial class PopupWindow : Window
         }
     }
 
-    private (List<PopupRow> Rows, ClipboardRepository.HistoryCursor? NextCursor) ReadResults(string query, SnippetCollection? collection,
+    private (List<PopupRow> Rows, ClipboardRepository.HistoryCursor? NextCursor) ReadResults(
+        string query, SnippetCollection? collection, ClipboardRepository.PopupHistoryCutoffs? cutoffs,
         CancellationToken token)
     {
         var rows = new List<PopupRow>();
@@ -304,7 +332,7 @@ public partial class PopupWindow : Window
             }
         }
 
-        var (clips, nextCursor) = _host.Clips.PopupPage(query, null, PageSize, token);
+        var (clips, nextCursor) = _host.Clips.PopupPage(query, null, PageSize, token, cutoffs);
         if (clips.Count > 0)
         {
             rows.Add(new HeaderRow("Clipboard History"));
@@ -333,7 +361,8 @@ public partial class PopupWindow : Window
             var existing = _rows.OfType<ClipRow>().Select(row => row.Item.Id).ToHashSet();
             do
             {
-                var (clips, nextCursor) = await Task.Run(() => _host.Clips.PopupPage(query, after, PageSize, token), token);
+                var cutoffs = HistoryCutoffs;
+                var (clips, nextCursor) = await Task.Run(() => _host.Clips.PopupPage(query, after, PageSize, token, cutoffs), token);
                 token.ThrowIfCancellationRequested();
                 _nextClipCursor = nextCursor;
                 var additions = clips.Where(clip => existing.Add(clip.Id)).ToList();
@@ -479,7 +508,7 @@ public partial class PopupWindow : Window
                 HidePopup(restoreFocus: false);
                 break;
             case ClipRow c:
-                if (_host.Clips.Get(c.Item.Id) is not { } item) return;
+                if (RefetchClip(c.Item.Id) is not { } item) return;
                 _host.Paster.Paste(item, _controller.TargetWindow, new WindowInteropHelper(this).Handle, plainText);
                 HidePopup(restoreFocus: false);
                 break;
@@ -495,15 +524,19 @@ public partial class PopupWindow : Window
                 HidePopup();
                 break;
             case ClipRow c:
-                if (_host.Clips.Get(c.Item.Id) is not { } item) return;
+                if (RefetchClip(c.Item.Id) is not { } item) return;
                 _host.Paster.Paste(item, _controller.TargetWindow, pasteIntoTarget: false);
                 HidePopup();
                 break;
         }
     }
 
-    /// <summary>Re-reads the row in case another path (fast append) changed it since the list was built.</summary>
-    private ClipItem Resolved(ClipItem item) => _host.Clips.Get(item.Id) ?? item;
+    private ClipItem? RefetchClip(long id)
+    {
+        var clip = _host.Clips.GetForPopup(id, HistoryCutoffs);
+        if (clip == null) Rebuild(keepSelection: true);
+        return clip;
+    }
 
     // MARK: - Preview
 
@@ -525,10 +558,13 @@ public partial class PopupWindow : Window
         Meta.Text = "";
         var returnAction = row is CollectionRow ? "Open" : Settings.AutoPasteEnabled ? "Paste" : "Copy";
         Shortcuts.Text = $"↑↓ Select    Enter {returnAction}    Ctrl+C Copy    Ctrl+Shift+V Plain text    Esc Close";
+        if (_filterExpired)
+            Shortcuts.Text += "\nExpired clips are hidden because cleanup failed. Check your archive folder.";
         switch (row)
         {
             case ClipRow c:
-                _ = LoadPreviewAsync(() => _host.Clips.Get(c.Item.Id), ShowClipPreview);
+                var cutoffs = HistoryCutoffs;
+                _ = LoadPreviewAsync(() => _host.Clips.GetForPopup(c.Item.Id, cutoffs), ShowClipPreview);
                 break;
             case SnippetRow s:
                 PreviewHost.Children.Add(TextPreview(s.Snippet.Content));
@@ -636,7 +672,7 @@ public partial class PopupWindow : Window
 
     private void TogglePin(ClipItem item)
     {
-        var fresh = _host.Clips.Get(item.Id);
+        var fresh = RefetchClip(item.Id);
         if (fresh == null) return;
         _host.Clips.SetPinned(fresh.Id, !fresh.Pinned);
         Rebuild(keepSelection: true);
@@ -651,10 +687,15 @@ public partial class PopupWindow : Window
     private void DeleteClicked(object sender, RoutedEventArgs e)
     {
         if (Results.SelectedItem is not ClipRow c) return;
-        var idx = Results.SelectedIndex;
-        _host.Clips.Delete(c.Item.Id);
-        Rebuild(preferredIndex: idx);
+        DeleteClip(c.Item.Id, Results.SelectedIndex);
         Search.Focus();
+    }
+
+    private void DeleteClip(long id, int? preferredIndex = null)
+    {
+        if (_filterExpired && RefetchClip(id) == null) return;
+        _host.Clips.Delete(id);
+        Rebuild(preferredIndex: preferredIndex);
     }
 
     private void StarClicked(object sender, RoutedEventArgs e)
@@ -665,7 +706,7 @@ public partial class PopupWindow : Window
 
     private void SaveAsSnippet(long itemId, long? collectionId)
     {
-        var item = _host.Clips.Get(itemId);
+        var item = RefetchClip(itemId);
         if (item?.TextContent == null) return;
         _modal = true;
         try
@@ -719,7 +760,7 @@ public partial class PopupWindow : Window
                     menu.Items.Add(add);
                 }
                 menu.Items.Add(new Separator());
-                Add("Delete", () => { _host.Clips.Delete(c.Item.Id); Rebuild(); });
+                Add("Delete", () => DeleteClip(c.Item.Id));
                 break;
             case SnippetRow s:
                 Add("Paste", () => ActivateRow(s, false), "Enter");

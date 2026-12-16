@@ -154,11 +154,39 @@ public sealed class RetentionService
         return removed;
     }
 
+    public event Action? TrimStatusChanged;
+    private volatile bool _trimFailed;
+    public bool TrimFailed => _trimFailed;
+
+    private void SetTrimFailed(bool failed)
+    {
+        if (_trimFailed == failed) return;
+        _trimFailed = failed;
+        TrimStatusChanged?.Invoke();
+    }
+
     /// <summary>Trims to the max item count, archiving text first if enabled.</summary>
     public int Trim()
     {
         var s = _settings();
-        return _repo.TrimTo(Math.Max(1, s.MaxHistoryItems), ArchiveDirectory(s)).Count;
+        var limit = Math.Max(1, s.MaxHistoryItems);
+        var directory = ArchiveDirectory(s);
+        bool StillCurrent()
+        {
+            var current = _settings();
+            return Math.Max(1, current.MaxHistoryItems) == limit && ArchiveDirectory(current) == directory;
+        }
+        try
+        {
+            var removed = _repo.TrimTo(limit, directory, StillCurrent);
+            if (StillCurrent()) SetTrimFailed(false);
+            return removed.Count;
+        }
+        catch
+        {
+            SetTrimFailed(true);
+            throw;
+        }
     }
 
     private static string? ArchiveDirectory(ClipboardSettings settings) =>

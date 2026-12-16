@@ -398,7 +398,7 @@ internal sealed class Paster
     private const string PasteMarkerFormat = "com.mukker.paste-operation";
     private static readonly uint PasteMarkerId = Native.RegisterClipboardFormat(PasteMarkerFormat);
 
-    private readonly record struct ClipboardWrite(uint Sequence, byte[] Marker)
+    internal readonly record struct ClipboardWrite(uint Sequence, byte[] Marker)
     {
         public static bool TryWrite(DataObject data, out ClipboardWrite write)
         {
@@ -756,18 +756,35 @@ internal sealed class FastAppendService : IDisposable
         try { copied = System.Windows.Clipboard.ContainsText() ? System.Windows.Clipboard.GetText() : ""; }
         catch { return; }
         if (ClipText.IsBlank(copied) || sequence != Native.GetClipboardSequenceNumber()) return;
-        var s = _settings();
-        if (!s.KeepText) return;
-        var plan = FastAppend.Plan(_repo.NewestTexts(2), copied, s.SeparatorString);
-        if (plan is not { } p || (s.CharacterLimit is int limit && p.Merged.Length > limit)) return;
-        _repo.UpdateText(p.Target.Id, p.Merged, ClipText.Sha256(p.Merged));
-        _repo.Touch(p.Target.Id, DateTime.Now);
-        if (s.FastAppendBackToClipboard)
+        var settings = _settings();
+        if (!settings.FastAppendEnabled || !settings.KeepText) return;
+        try
         {
-            Paster.CopyText(p.Merged);
-            _monitor.SuppressCurrent();
+            var plan = FastAppend.Plan(_repo.NewestTexts(2), copied, settings.SeparatorString);
+            if (plan is not { } p || (settings.CharacterLimit is int limit && p.Merged.Length > limit)) return;
+
+            var committed = false;
+            var when = DateTime.Now;
+            await _monitor.Enqueue(() =>
+            {
+                if (sequence == Native.GetClipboardSequenceNumber())
+                    committed = _repo.TryMergeText(p.Target, p.Newest, p.Merged, when);
+            });
+            if (!committed) return;
+
+            if (_settings().FastAppendBackToClipboard && sequence == Native.GetClipboardSequenceNumber())
+            {
+                var data = new DataObject();
+                data.SetText(p.Merged, TextDataFormat.UnicodeText);
+                if (Paster.ClipboardWrite.TryWrite(data, out var write) && write.IsCurrent())
+                    _monitor.SuppressCurrent(write.Sequence);
+            }
+            if (_settings().PlayAppendSound) System.Media.SystemSounds.Asterisk.Play();
         }
-        if (s.PlayAppendSound) System.Media.SystemSounds.Asterisk.Play();
+        catch (Exception e)
+        {
+            AppHost.Log($"Fast append failed: {e.GetType().Name}");
+        }
     }
 
     public void Dispose()
