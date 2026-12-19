@@ -31,6 +31,10 @@ final class ActiveAppTracker {
 
     struct PasteTarget {
         fileprivate let app: NSRunningApplication
+        /// The focused element at capture time, if it is to be checked again.
+        /// Nil means any focus within `app` will do: the popup only needs the
+        /// app, and Chromium/Electron apps report no focused element at all
+        /// until something asks them to build their Accessibility tree.
         fileprivate let element: AXUIElement?
         fileprivate let window: NSWindow?
         fileprivate let textFocus: TextFocus?
@@ -42,34 +46,51 @@ final class ActiveAppTracker {
             app.activate()
         }
 
+        var bundleIdentifier: String? { app.bundleIdentifier }
+
+        /// Whether a paste sent now would land where it was meant to.
         @MainActor
-        var focusedPID: pid_t? {
-            guard !app.isTerminated,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return nil }
+        var isFocused: Bool {
+            guard !app.isTerminated else { return false }
+            let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
             if app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
-                guard let window, let textFocus, NSApp.keyWindow === window,
-                      textFocus.matches(window.firstResponder), NSApp.isActive else { return nil }
-            } else {
-                guard let element, let focused = ActiveAppTracker.focusedElement(),
-                      CFEqual(element, focused) else { return nil }
+                guard frontmost == app.processIdentifier, let window, let textFocus,
+                      NSApp.keyWindow === window, NSApp.isActive else { return false }
+                return textFocus.matches(window.firstResponder)
             }
-            return app.processIdentifier
+            return ActiveAppTracker.focusMatches(targetPID: app.processIdentifier, element: element,
+                                                 frontmostPID: frontmost,
+                                                 focusedElement: ActiveAppTracker.focusedElement())
         }
+    }
+
+    /// The destination rule for other apps: the target app must be in front
+    /// and, when an element was captured, that element must still have focus.
+    nonisolated static func focusMatches(targetPID: pid_t, element: AXUIElement?, frontmostPID: pid_t?,
+                                         focusedElement: @autoclosure () -> AXUIElement?) -> Bool {
+        guard frontmostPID == targetPID else { return false }
+        guard let element else { return true }
+        guard let focused = focusedElement() else { return false }
+        return CFEqual(element, focused)
     }
 
     private(set) var pasteTarget: PasteTarget?
 
     /// Capture before the popup makes itself key. Reset the target on every open.
+    /// Only the app is recorded: the popup closes when it loses focus, so the
+    /// user can't move the focus inside the app while it is open.
     func captureFrontmost() {
         guard let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
             pasteTarget = nil
             return
         }
-        pasteTarget = Self.capture(app)
+        pasteTarget = PasteTarget(app: app, element: nil, window: nil, textFocus: nil)
     }
 
     /// Dictation has its own immutable target and can also deliver to a text field in Mukker.
+    /// The user keeps working while speaking, so the focused element is recorded
+    /// too whenever the app exposes one.
     static func captureDictationTarget() -> PasteTarget? {
         guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
         return capture(app)
@@ -82,9 +103,13 @@ final class ActiveAppTracker {
                   let textFocus = TextFocus(responder) else { return nil }
             return PasteTarget(app: app, element: nil, window: window, textFocus: textFocus)
         }
-        guard PermissionsService.shared.hasAccessibilityPermission, let element = focusedElement() else { return nil }
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success, pid == app.processIdentifier else { return nil }
+        var element = focusedElement()
+        if let found = element {
+            var pid: pid_t = 0
+            // Some apps host their content in a helper process; an element that
+            // isn't the app's own can't identify the destination.
+            if AXUIElementGetPid(found, &pid) != .success || pid != app.processIdentifier { element = nil }
+        }
         return PasteTarget(app: app, element: element, window: nil, textFocus: nil)
     }
 

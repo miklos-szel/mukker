@@ -148,13 +148,38 @@ final class Paster {
     private func deliver(_ write: ClipboardWrite, target: ActiveAppTracker.PasteTarget?, autoPaste: Bool,
                          reactivate: Bool, completion: @escaping (Result) -> Void) {
         guard autoPaste else { completion(.copied); return }
-        guard PermissionsService.shared.hasAccessibilityPermission else { completion(.pasteFailed); return }
-        guard let target else { completion(.focusChanged); return }
+        let finish: (Result) -> Void = { result in
+            // Never the content, only where it went and how it ended.
+            let app = target?.bundleIdentifier ?? "none"
+            Log.paste.info("paste to \(app, privacy: .public): \(String(describing: result), privacy: .public)")
+            completion(result)
+        }
+        guard PermissionsService.shared.hasAccessibilityPermission else { finish(.pasteFailed); return }
+        guard let target else { finish(.focusChanged); return }
         if reactivate { target.reactivateIfSafe() }
         // Let the popup relinquish keyboard focus before checking the destination.
         DispatchQueue.main.asyncAfter(deadline: .now() + (reactivate ? 0.08 : 0.04)) {
-            self.sendCommandV(to: target, write: write, completion: completion)
+            self.sendWhenFocused(to: target, write: write,
+                                 retryUntil: reactivate ? Date().addingTimeInterval(Self.activationTimeout) : nil,
+                                 completion: finish)
         }
+    }
+
+    /// How long an app may take to come back to the front after the popup closes.
+    private static let activationTimeout: TimeInterval = 0.42
+
+    /// Activation is asynchronous and may take longer than the first delay, so
+    /// a popup paste keeps checking for the target until `retryUntil`.
+    @MainActor
+    private func sendWhenFocused(to target: ActiveAppTracker.PasteTarget, write: ClipboardWrite,
+                                 retryUntil: Date?, completion: @escaping (Result) -> Void) {
+        if let retryUntil, Date() < retryUntil, !target.isFocused {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+                self.sendWhenFocused(to: target, write: write, retryUntil: retryUntil, completion: completion)
+            }
+            return
+        }
+        sendCommandV(to: target, write: write, completion: completion)
     }
 
     private func writeToPasteboard(_ item: ClipItem, plainText: Bool) -> ClipboardWrite? {
@@ -187,29 +212,34 @@ final class Paster {
                               completion: (Result) -> Void) {
         let src = CGEventSource(stateID: .combinedSessionState)
         let vKeyCode = CGKeyCode(kVK_ANSI_V)
-        guard let vDown = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: true),
+        guard let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Command), keyDown: true),
+              let vDown = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: true),
               let vUp = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: false),
+              let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Command), keyDown: false),
               CGPreflightPostEventAccess() else {
             completion(.pasteFailed)
             return
         }
+        cmdDown.flags = .maskCommand
         vDown.flags = .maskCommand
         vUp.flags = .maskCommand
 
+        // Focus first: it may query another process, and the clipboard must be
+        // checked last, right before the keys go out.
+        let focusMatches = target.isFocused
         guard write.isCurrent(on: .general) else {
             completion(.clipboardChanged)
             return
         }
-        let pid = target.focusedPID
         if let result = Result.validate(expectedChangeCount: write.changeCount,
                                         actualChangeCount: NSPasteboard.general.changeCount,
-                                        focusMatches: pid != nil) {
+                                        focusMatches: focusMatches) {
             completion(result)
             return
         }
-        guard let pid else { return }
-        vDown.postToPid(pid)
-        vUp.postToPid(pid)
+        // Through the HID tap, like a real key press, not `postToPid`: the
+        // target has just been verified to be in front.
+        for event in [cmdDown, vDown, vUp, cmdUp] { event.post(tap: .cghidEventTap) }
         completion(.sent)
     }
 

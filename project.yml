@@ -52,8 +52,8 @@ targets:
         CFBundleDisplayName: Mukker
         CFBundleIdentifier: com.mukker.Mukker
         CFBundleIconName: AppIcon
-        CFBundleShortVersionString: "1.7.0"
-        CFBundleVersion: "30"
+        CFBundleShortVersionString: "1.7.1"
+        CFBundleVersion: "31"
         CFBundlePackageType: APPL
         LSMinimumSystemVersion: "14.0"
         LSUIElement: true

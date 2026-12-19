@@ -27,19 +27,37 @@ enum PopupPalette {
     static var searchTextColor: NSColor { customForeground ?? PopupTheme.searchTextColor }
     static var searchPlaceholderColor: NSColor { customForeground ?? PopupTheme.searchPlaceholderColor }
 
+    /// Forced to match a custom background, so the dynamic `PopupTheme` colors
+    /// resolve to the variant that is readable on it.
     static var customAppearance: NSAppearance? {
-        guard let customForeground else { return nil }
-        return NSAppearance(named: customForeground == .black ? .aqua : .darkAqua)
+        guard let luminance = customLuminance else { return nil }
+        return NSAppearance(named: luminance > 0.179 ? .aqua : .darkAqua)
     }
 
     private static var customForeground: NSColor? {
-        guard let custom, let rgb = NSColor(custom).usingColorSpace(.sRGB) else { return nil }
+        customLuminance.flatMap(foregroundOverride(forLuminance:))
+    }
+
+    private static var customLuminance: CGFloat? {
+        custom.flatMap { luminance(of: NSColor($0)) }
+    }
+
+    /// Plain black or white, whichever contrasts more, for a mid-tone background
+    /// where the theme's grays would be hard to read. Nil on a clearly light or
+    /// dark one: there the theme colors read well, and flattening them all to
+    /// black makes the whole list look bold.
+    nonisolated static func foregroundOverride(forLuminance luminance: CGFloat) -> NSColor? {
+        guard luminance > 0.05, luminance < 0.8 else { return nil }
+        return luminance > 0.179 ? .black : .white
+    }
+
+    /// WCAG relative luminance, 0 (black) to 1 (white).
+    nonisolated static func luminance(of color: NSColor) -> CGFloat? {
+        guard let rgb = color.usingColorSpace(.sRGB) else { return nil }
         func linear(_ value: CGFloat) -> CGFloat {
             value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
         }
-        let luminance = 0.2126 * linear(rgb.redComponent)
+        return 0.2126 * linear(rgb.redComponent)
             + 0.7152 * linear(rgb.greenComponent) + 0.0722 * linear(rgb.blueComponent)
-        // Choose the higher contrast of black and white, including mid-tone colors.
-        return luminance > 0.179 ? .black : .white
     }
 }

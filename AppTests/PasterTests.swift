@@ -11,6 +11,28 @@ final class PasterTests: XCTestCase {
                        .clipboardChanged)
     }
 
+    /// Chromium and Electron apps expose no focused element; pasting into them
+    /// must still work, but only while they are in front.
+    func testTargetWithoutElementOnlyNeedsItsAppInFront() {
+        XCTAssertTrue(ActiveAppTracker.focusMatches(targetPID: 10, element: nil, frontmostPID: 10,
+                                                    focusedElement: nil))
+        XCTAssertFalse(ActiveAppTracker.focusMatches(targetPID: 10, element: nil, frontmostPID: 11,
+                                                     focusedElement: nil))
+        XCTAssertFalse(ActiveAppTracker.focusMatches(targetPID: 10, element: nil, frontmostPID: nil,
+                                                     focusedElement: nil))
+    }
+
+    func testTargetWithElementRejectsADifferentOne() {
+        let original = AXUIElementCreateApplication(10)
+        let other = AXUIElementCreateApplication(11)
+        XCTAssertTrue(ActiveAppTracker.focusMatches(targetPID: 10, element: original, frontmostPID: 10,
+                                                    focusedElement: AXUIElementCreateApplication(10)))
+        XCTAssertFalse(ActiveAppTracker.focusMatches(targetPID: 10, element: original, frontmostPID: 10,
+                                                     focusedElement: other))
+        XCTAssertFalse(ActiveAppTracker.focusMatches(targetPID: 10, element: original, frontmostPID: 10,
+                                                     focusedElement: nil))
+    }
+
     @MainActor
     func testClipboardWriteRequiresItsOwnMarkerAndGeneration() throws {
         let pasteboard = NSPasteboard.withUniqueName()
