@@ -224,13 +224,16 @@ final class Paster {
         vDown.flags = .maskCommand
         vUp.flags = .maskCommand
 
+        // Focus first: it may query another process, and the clipboard must be
+        // checked last, right before the keys go out.
+        let focusMatches = target.isFocused
         guard write.isCurrent(on: .general) else {
             completion(.clipboardChanged)
             return
         }
         if let result = Result.validate(expectedChangeCount: write.changeCount,
                                         actualChangeCount: NSPasteboard.general.changeCount,
-                                        focusMatches: target.isFocused) {
+                                        focusMatches: focusMatches) {
             completion(result)
             return
         }
