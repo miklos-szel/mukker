@@ -3,6 +3,16 @@
 All notable changes to Mukker are documented here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.7.1] - 2026-12-19
+
+### Fixed
+- **Pasting from the popup works in every app again.** In 1.7.0, pressing Enter on a history item
+  or snippet only copied it when the app did not report its focused text field, as browsers such as
+  Brave and Chrome and Electron apps often don't. Dictation into those apps is fixed too.
+- The popup waits up to half a second for a slow app to come back to the front before it gives up.
+- The popup's history list has its softer text colors and colored stars back. 1.7.0 drew everything
+  in solid black on the default white background, which made the list look bold.
+
 ## [1.7.0] - 2026-12-16
 
 ### Changed

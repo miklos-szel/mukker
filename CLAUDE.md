@@ -264,8 +264,12 @@ point is a plain AppKit `App/App/main.swift`.
    `Color+Hex.swift`. Default: white background, 7 pt orange bezel, both on. Changes take effect
    the next open.
 5. `Paster.paste(_:)` (`@MainActor`) writes to `NSPasteboard.general`, optionally bumps
-   `lastUsedAt` (`moveToTopOnUse`), then `ActiveAppTracker.shared.reactivate()` + a CGEvent ⌘V to
-   `cghidEventTap` after ~80 ms. Without AX trust we silently degrade to copy-only. `paste(_:)`
+   `lastUsedAt` (`moveToTopOnUse`), re-activates the captured app and, after 80 ms, sends a CGEvent
+   ⌘V to `cghidEventTap` once that app is frontmost (polled for up to ~0.5 s) and the clipboard
+   still holds our write. Anything else degrades to copy-only with a short notice; the outcome is
+   in `Log.paste`. **The popup's target is the app, never its focused element**: Chromium/Electron
+   apps report none until asked to build their AX tree, and requiring one made 1.7.0 refuse to
+   paste into browsers. Dictation does re-check the element, but only if one was captured. `paste(_:)`
    calls `ClipboardMonitor.suppressNextChange()` after its write so a pasted history item is not
    re-captured as a fresh copy; `pasteText` (snippets) deliberately still lands in history.
 

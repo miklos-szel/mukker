@@ -137,7 +137,7 @@ struct PopupRow: View {
                 if let secondary = secondaryText {
                     Text(secondary)
                         .font(.system(size: 10, design: secondaryMonospaced ? .monospaced : .default))
-                        .foregroundStyle(isSelected ? Color.white : PopupPalette.secondaryText)
+                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : PopupPalette.secondaryText)
                         .lineLimit(1)
                 }
             }

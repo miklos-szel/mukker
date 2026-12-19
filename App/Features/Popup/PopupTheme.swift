@@ -13,7 +13,7 @@ enum PopupTheme {
     static let rowSelected = color(light: rgb(0.50, 0.25, 0.90), dark: rgb(0.55, 0.30, 0.95))
     static let rowSelectedBottom = color(light: rgb(0.44, 0.18, 0.84), dark: rgb(0.48, 0.22, 0.88))
     static let primaryText = color(light: white(0.13), dark: white(0.92))
-    static let secondaryText = color(light: white(0.36), dark: white(0.68))
+    static let secondaryText = color(light: white(0.45), dark: white(0.62))
     static let tertiaryText = color(light: white(0.55), dark: white(0.50))
     static let accent = color(light: rgb(0.50, 0.25, 0.90), dark: rgb(0.68, 0.50, 1.0))
     /// Deeper amber in light mode so stars remain legible on white backgrounds.
